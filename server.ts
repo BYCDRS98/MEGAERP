@@ -134,11 +134,63 @@ async function fetchJsonWithRetry(
   return { ok: false, status: 502, data: null };
 }
 
+function cleanSunatField(v: unknown): string {
+  if (v === null || v === undefined) return '';
+  const s = String(v).replace(/\s+/g, ' ').trim();
+  if (
+    !s ||
+    s === '-' ||
+    s === '--' ||
+    s.toUpperCase() === 'SIN DATO' ||
+    s.toUpperCase() === 'NO DISPONIBLE'
+  ) {
+    return '';
+  }
+  return s;
+}
+
 function buildAddressFromFields(data: Record<string, unknown>): string {
-  const parts = [data.direccion, data.distrito, data.provincia, data.departamento]
-    .filter((v) => v && String(v).trim() && String(v).trim() !== '-')
-    .map((v) => String(v).trim());
-  return Array.from(new Set(parts)).join(', ');
+  const direct =
+    cleanSunatField(data.direccion_completa) ||
+    cleanSunatField(data.direccion) ||
+    cleanSunatField(data.domicilioFiscal) ||
+    cleanSunatField(data.domicilio_fiscal);
+
+  let street = direct;
+  if (!street) {
+    const composed = [
+      cleanSunatField(data.viaTipo),
+      cleanSunatField(data.viaNombre),
+      cleanSunatField(data.numero) ? `NRO ${cleanSunatField(data.numero)}` : '',
+      cleanSunatField(data.interior) ? `INT ${cleanSunatField(data.interior)}` : '',
+      cleanSunatField(data.manzana) ? `MZ ${cleanSunatField(data.manzana)}` : '',
+      cleanSunatField(data.lote) ? `LT ${cleanSunatField(data.lote)}` : '',
+      cleanSunatField(data.dpto) ? `DPTO ${cleanSunatField(data.dpto)}` : '',
+      cleanSunatField(data.zonaCodigo),
+      cleanSunatField(data.zonaTipo),
+    ].filter(Boolean);
+    street = composed.join(' ').trim();
+  }
+
+  const locationParts = [
+    cleanSunatField(data.distrito),
+    cleanSunatField(data.provincia),
+    cleanSunatField(data.departamento),
+  ].filter(Boolean);
+
+  const resultParts: string[] = [];
+  if (street) resultParts.push(street);
+  const streetUpper = street.toUpperCase();
+  for (const loc of locationParts) {
+    const locUpper = loc.toUpperCase();
+    if (
+      !streetUpper.includes(locUpper) &&
+      !resultParts.some((p) => p.toUpperCase() === locUpper)
+    ) {
+      resultParts.push(loc);
+    }
+  }
+  return resultParts.join(', ');
 }
 
 async function startServer() {

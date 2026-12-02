@@ -8,8 +8,10 @@ import {
   LogOut,
   PanelLeftClose,
   PanelLeftOpen,
+  ShieldCheck,
 } from 'lucide-react';
 import type { ActiveView, CompanyInfo, CorporateLogos, UsuarioDoc } from '../types';
+import { getBrandDisplayName, getBrandMonogram } from '../lib/utils';
 
 interface SidebarProps {
   activeView: ActiveView;
@@ -22,6 +24,9 @@ interface SidebarProps {
   company: CompanyInfo;
   lowStockCount: number;
   pendingQuotesCount: number;
+  activeWarrantiesCount?: number;
+  urgentWarrantiesCount?: number;
+  allowedViews?: ActiveView[];
   mobileOpen: boolean;
   onCloseMobile: () => void;
 }
@@ -35,6 +40,7 @@ const NAV_ITEMS: Array<{
   { id: 'pos', label: 'Nueva Venta', icon: ShoppingCart },
   { id: 'cotizaciones', label: 'Cotizaciones', icon: FileText },
   { id: 'kardex', label: 'Kardex & Stock', icon: Package },
+  { id: 'garantias', label: 'Garantías', icon: ShieldCheck },
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { id: 'configuracion', label: 'Configuración', icon: Settings },
 ];
@@ -50,10 +56,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
   company,
   lowStockCount,
   pendingQuotesCount,
+  activeWarrantiesCount = 0,
+  urgentWarrantiesCount = 0,
+  allowedViews,
   mobileOpen,
   onCloseMobile,
 }) => {
   const initials = (user.nombre || user.email || 'US').slice(0, 2).toUpperCase();
+  const visibleNavItems = allowedViews && allowedViews.length > 0
+    ? NAV_ITEMS.filter((item) => allowedViews.includes(item.id))
+    : user.rol === 'admin'
+    ? NAV_ITEMS
+    : NAV_ITEMS.filter((item) => item.id !== 'configuracion');
+
+  const menuBrandName = getBrandDisplayName(company);
+  const menuBrandMonogram = getBrandMonogram(menuBrandName);
 
   const renderSidebarInner = (isCollapsed: boolean) => (
     <div className="flex flex-col h-full justify-between py-3 px-2.5 select-none">
@@ -68,28 +85,34 @@ export const Sidebar: React.FC<SidebarProps> = ({
             logos.isotipo ? (
               <img
                 src={logos.isotipo}
-                alt="Isotipo"
+                alt={menuBrandName}
                 className="w-10 h-10 rounded-full object-contain bg-white/10 p-1"
               />
             ) : (
-              <div className="w-10 h-10 rounded-full bg-white text-[#1c1917] flex items-center justify-center font-display font-extrabold text-sm tracking-tight shadow-sm shrink-0">
-                MC
+              <div
+                title={menuBrandName}
+                className="w-10 h-10 rounded-full bg-white text-[#1c1917] flex items-center justify-center font-display font-extrabold text-sm tracking-tight shadow-sm shrink-0"
+              >
+                {menuBrandMonogram}
               </div>
             )
           ) : logos.horizontalDark ? (
             <img
               src={logos.horizontalDark}
-              alt={company.nombre}
+              alt={menuBrandName}
               className="h-9 max-w-[180px] object-contain"
             />
           ) : (
             <div className="flex items-center gap-3 overflow-hidden">
               <div className="w-9 h-9 rounded-full bg-white text-[#1c1917] flex items-center justify-center font-display font-extrabold text-sm tracking-tight shadow-sm shrink-0">
-                MC
+                {menuBrandMonogram}
               </div>
               <div className="min-w-0">
-                <p className="font-display font-bold text-[17px] text-white tracking-tight truncate leading-none">
-                  Mega ERP
+                <p
+                  title={menuBrandName}
+                  className="font-display font-bold text-[17px] text-white tracking-tight truncate leading-none"
+                >
+                  {menuBrandName}
                 </p>
                 <p className="text-[11px] text-[#b4aaa0] truncate mt-1 font-medium">
                   Hardware & Soporte
@@ -101,7 +124,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         {/* Navigation Capsules in exact operational hierarchy */}
         <nav className="space-y-1.5" aria-label="Menú principal">
-          {NAV_ITEMS.map((item) => {
+          {visibleNavItems.map((item) => {
             const Icon = item.icon;
             const isActive = activeView === item.id;
             const badgeCount =
@@ -109,6 +132,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 ? lowStockCount
                 : item.id === 'cotizaciones'
                 ? pendingQuotesCount
+                : item.id === 'garantias'
+                ? activeWarrantiesCount
                 : 0;
 
             return (
@@ -150,7 +175,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 {!isCollapsed && badgeCount > 0 && (
                   <span
                     className={`text-[11px] font-mono-num px-2 py-0.5 rounded-full shrink-0 ${
-                      item.id === 'kardex'
+                      item.id === 'garantias' && urgentWarrantiesCount > 0
+                        ? 'bg-red-500/25 text-red-200'
+                        : item.id === 'kardex'
                         ? 'bg-amber-400/20 text-amber-200'
                         : 'bg-white/15 text-[#f3f2ef]'
                     }`}
@@ -181,7 +208,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   {user.nombre}
                 </p>
                 <p className="text-[11px] text-[#9e958d] truncate mt-0.5">
-                  {user.rol === 'admin' ? 'Administrador' : 'Vendedor'}
+                  {user.rol === 'admin'
+                    ? 'Administrador'
+                    : user.rol === 'soporte'
+                    ? 'Soporte Técnico'
+                    : 'Vendedor'}
                 </p>
               </div>
             )}

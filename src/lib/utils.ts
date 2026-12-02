@@ -1,12 +1,18 @@
-import type { Timestamp } from 'firebase/firestore';
 import type {
+  AlertSettings,
   ApiSettings,
   CompanyInfo,
   CorporateLogos,
+  DateValue,
   ExpressLineCategory,
   ExpressQuoteLine,
+  PagoDualDetalle,
+  PagoSplitItem,
   ProductoDoc,
   RoundingRule,
+  SaleDocumentType,
+  SalesGoalSettings,
+  VentaDoc,
 } from '../types';
 
 export const STORAGE_KEYS = {
@@ -16,6 +22,9 @@ export const STORAGE_KEYS = {
   COMPANY: 'mega_erp_company',
   TC_BACKUP: 'mega_erp_tc_backup',
   SIDEBAR_COLLAPSED: 'mega_erp_sidebar_collapsed',
+  ALERT_SETTINGS: 'mega_erp_alert_settings',
+  SALES_GOALS: 'mega_erp_sales_goals',
+  ROTULO_DIMENSIONS: 'mega_erp_rotulo_dimensions',
 };
 
 export const DEFAULT_API_SETTINGS: ApiSettings = {
@@ -27,9 +36,14 @@ export const DEFAULT_API_SETTINGS: ApiSettings = {
 
 export const DEFAULT_COMPANY_INFO: CompanyInfo = {
   nombre: 'MEGA ERP TECH & HARDWARE S.A.C.',
+  nombre_comercial: '',
   ruc: '20608429151',
   direccion: 'Av. Wilson 1245, Galería Compuplaza, Cercado de Lima',
   telefono: '+51 987 654 321',
+  correo: '',
+  serie_boleta: 'B001',
+  serie_factura: 'F001',
+  serie_nota: 'NV01',
 };
 
 export const DEFAULT_LOGOS: CorporateLogos = {
@@ -97,6 +111,229 @@ export function saveCompanyInfo(info: CompanyInfo): void {
   localStorage.setItem(STORAGE_KEYS.COMPANY, JSON.stringify(info));
 }
 
+export function getBrandDisplayName(company?: Partial<CompanyInfo> | null): string {
+  const custom = (company?.nombre_comercial || '').trim();
+  return custom || 'Mega ERP';
+}
+
+export function getBrandMonogram(brandName: string): string {
+  const clean = (brandName || '').trim();
+  if (!clean) return 'ME';
+  const words = clean.split(/\s+/).filter(Boolean);
+  if (words.length >= 2) {
+    return `${words[0][0] || ''}${words[1][0] || ''}`.toUpperCase();
+  }
+  return clean.slice(0, 2).toUpperCase();
+}
+
+export function getPagoDualSplits(pd?: PagoDualDetalle | null): PagoSplitItem[] {
+  if (!pd) return [];
+  if (Array.isArray(pd.pagos) && pd.pagos.length > 0) {
+    return pd.pagos
+      .map((p) => ({
+        metodo: p.metodo,
+        monto: Math.round((Number(p.monto) || 0) * 100) / 100,
+        ...(p.codigo_operacion ? { codigo_operacion: String(p.codigo_operacion).trim() } : {}),
+      }))
+      .filter((p) => p.monto > 0);
+  }
+  const splits: PagoSplitItem[] = [];
+  if (pd.metodo_1 && Number(pd.monto_1) > 0) {
+    splits.push({
+      metodo: pd.metodo_1,
+      monto: Math.round((Number(pd.monto_1) || 0) * 100) / 100,
+    });
+  }
+  if (pd.metodo_2 && Number(pd.monto_2) > 0) {
+    splits.push({
+      metodo: pd.metodo_2,
+      monto: Math.round((Number(pd.monto_2) || 0) * 100) / 100,
+      ...(pd.codigo_operacion_2 ? { codigo_operacion: String(pd.codigo_operacion_2).trim() } : {}),
+    });
+  }
+  return splits;
+}
+
+export function formatPagoDualSummary(pd?: PagoDualDetalle | null): string {
+  const splits = getPagoDualSplits(pd);
+  if (splits.length === 0) return '';
+  return splits.map((s) => `${s.metodo}: ${formatPEN(s.monto)}`).join(' + ');
+}
+
+export function getPagoDualOperationCodes(pd?: PagoDualDetalle | null): string {
+  const splits = getPagoDualSplits(pd);
+  const codes = splits
+    .map((s) => (s.codigo_operacion || '').trim())
+    .filter(Boolean);
+  if (codes.length === 0 && pd?.codigo_operacion_2?.trim()) {
+    return pd.codigo_operacion_2.trim();
+  }
+  return Array.from(new Set(codes)).join(' / ');
+}
+
+export const DEFAULT_ALERT_SETTINGS: AlertSettings = {
+  lowStockThreshold: 5,
+  lowStockNotificationsEnabled: true,
+};
+
+export function loadAlertSettings(): AlertSettings {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.ALERT_SETTINGS);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      const threshold = Number(parsed.lowStockThreshold);
+      return {
+        lowStockThreshold: Number.isFinite(threshold) && threshold >= 0 ? Math.floor(threshold) : 5,
+        lowStockNotificationsEnabled: parsed.lowStockNotificationsEnabled !== false,
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return DEFAULT_ALERT_SETTINGS;
+}
+
+export function saveAlertSettings(settings: AlertSettings): void {
+  localStorage.setItem(STORAGE_KEYS.ALERT_SETTINGS, JSON.stringify(settings));
+}
+
+export const DEFAULT_SALES_GOAL_SETTINGS: SalesGoalSettings = {
+  defaultMonthlyGoal: 0,
+  monthlyGoals: {},
+};
+
+export function loadSalesGoalSettings(): SalesGoalSettings {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.SALES_GOALS);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      const def = Number(parsed.defaultMonthlyGoal);
+      const map: Record<string, number> = {};
+      if (parsed.monthlyGoals && typeof parsed.monthlyGoals === 'object') {
+        for (const [k, v] of Object.entries(parsed.monthlyGoals as Record<string, unknown>)) {
+          const num = Number(v);
+          if (Number.isFinite(num) && num >= 0) {
+            map[k] = num;
+          }
+        }
+      }
+      return {
+        defaultMonthlyGoal: Number.isFinite(def) && def >= 0 ? def : 0,
+        monthlyGoals: map,
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return DEFAULT_SALES_GOAL_SETTINGS;
+}
+
+export function saveSalesGoalSettings(settings: SalesGoalSettings): void {
+  localStorage.setItem(STORAGE_KEYS.SALES_GOALS, JSON.stringify(settings));
+}
+
+export function getMonthKey(date: Date = new Date()): string {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+}
+
+export function getGoalForMonth(settings: SalesGoalSettings, monthKey: string): number {
+  if (monthKey in settings.monthlyGoals) {
+    const val = Number(settings.monthlyGoals[monthKey]);
+    if (Number.isFinite(val) && val > 0) return val;
+  }
+  return Number(settings.defaultMonthlyGoal) > 0 ? Number(settings.defaultMonthlyGoal) : 0;
+}
+
+export function isDateWithinRange(
+  value: DateValue,
+  dateFrom: string,
+  dateTo: string
+): boolean {
+  if (!dateFrom && !dateTo) return true;
+  const d = toDateObj(value);
+  if (!d || d.getTime() <= 0) return false;
+  if (dateFrom) {
+    const [y, m, day] = dateFrom.split('-').map(Number);
+    if (y && m && day) {
+      const start = new Date(y, m - 1, day, 0, 0, 0, 0).getTime();
+      if (d.getTime() < start) return false;
+    }
+  }
+  if (dateTo) {
+    const [y, m, day] = dateTo.split('-').map(Number);
+    if (y && m && day) {
+      const end = new Date(y, m - 1, day, 23, 59, 59, 999).getTime();
+      if (d.getTime() > end) return false;
+    }
+  }
+  return true;
+}
+
+export function isServiceProduct(
+  prod?: Pick<ProductoDoc, 'tipo' | 'categoria'> | null
+): boolean {
+  if (!prod) return false;
+  return prod.tipo === 'servicio' || prod.categoria === 'Servicios Técnicos';
+}
+
+export function getDefaultSeriesForDocType(
+  docType: SaleDocumentType,
+  company: CompanyInfo
+): string {
+  if (docType === 'Factura') {
+    return (company.serie_factura || 'F001').trim().toUpperCase() || 'F001';
+  }
+  if (docType === 'Nota de Venta') {
+    return (company.serie_nota || 'NV01').trim().toUpperCase() || 'NV01';
+  }
+  return (company.serie_boleta || 'B001').trim().toUpperCase() || 'B001';
+}
+
+export function getNextComprobanteNumber(ventas: VentaDoc[], serie: string): string {
+  const cleanSerie = serie.trim().toUpperCase();
+  let maxNum = 0;
+  for (const v of ventas) {
+    const vSerie = (v.serie_comprobante || '').trim().toUpperCase();
+    if (vSerie === cleanSerie && v.numero_comprobante) {
+      const parsed = parseInt(String(v.numero_comprobante).replace(/\D/g, ''), 10);
+      if (Number.isFinite(parsed) && parsed > maxNum) {
+        maxNum = parsed;
+      }
+    }
+  }
+  return String(maxNum + 1).padStart(6, '0');
+}
+
+export function getSaleDocumentMeta(venta: VentaDoc, fallbackCompany: CompanyInfo) {
+  const docType = venta.tipo_comprobante;
+  const docTitle =
+    docType === 'Factura'
+      ? 'FACTURA DE VENTA'
+      : docType === 'Boleta'
+      ? 'BOLETA DE VENTA'
+      : docType === 'Nota de Venta'
+      ? 'NOTA DE VENTA'
+      : 'COMPROBANTE DE VENTA';
+
+  const composedCode =
+    venta.comprobante_completo ||
+    (venta.serie_comprobante && venta.numero_comprobante
+      ? `${venta.serie_comprobante}-${venta.numero_comprobante}`
+      : venta.serie_comprobante
+      ? venta.serie_comprobante
+      : `V-${venta.id.slice(0, 8).toUpperCase()}`);
+
+  return {
+    docType: docType || 'Comprobante',
+    docTitle,
+    docCode: composedCode,
+    issuerName: (venta.empresa_nombre || fallbackCompany.nombre || 'MEGA ERP').trim(),
+    issuerRuc: (venta.empresa_ruc || fallbackCompany.ruc || '').trim(),
+    issuerAddress: (venta.empresa_direccion || fallbackCompany.direccion || '').trim(),
+    issuerPhone: (venta.empresa_telefono || fallbackCompany.telefono || '').trim(),
+  };
+}
+
 export function applyRoundingRule(price: number, rule: RoundingRule): number {
   const safe = Number.isFinite(price) && price > 0 ? price : 0;
   if (rule === 'ceil') {
@@ -133,18 +370,9 @@ export function formatRawUSD(amountUSD: number): string {
   })}`;
 }
 
-export function formatDateTime(value: Timestamp | Date | number | null | undefined): string {
-  if (!value) return '—';
-  let date: Date;
-  if (typeof value === 'number') {
-    date = new Date(value);
-  } else if (value instanceof Date) {
-    date = value;
-  } else if (typeof (value as Timestamp).toDate === 'function') {
-    date = (value as Timestamp).toDate();
-  } else {
-    return '—';
-  }
+export function formatDateTime(value: DateValue): string {
+  const date = toDateObj(value);
+  if (!date || Number.isNaN(date.getTime()) || date.getTime() <= 0) return '—';
   return date.toLocaleString('es-PE', {
     day: '2-digit',
     month: 'short',
@@ -154,11 +382,18 @@ export function formatDateTime(value: Timestamp | Date | number | null | undefin
   });
 }
 
-export function toDateObj(value: Timestamp | Date | number | null | undefined): Date {
+export function toDateObj(value: DateValue): Date {
   if (!value) return new Date(0);
   if (typeof value === 'number') return new Date(value);
+  if (typeof value === 'string') {
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? new Date(0) : parsed;
+  }
   if (value instanceof Date) return value;
-  if (typeof (value as Timestamp).toDate === 'function') return (value as Timestamp).toDate();
+  if (typeof value === 'object') {
+    if (typeof value.toDate === 'function') return value.toDate();
+    if (typeof value.seconds === 'number') return new Date(value.seconds * 1000);
+  }
   return new Date(0);
 }
 
@@ -590,3 +825,102 @@ export function parseExpressPasteText(
     };
   });
 }
+
+// ============================================================================
+// SUNAT PERÚ — VALIDACIÓN DE RUC (MÓDULO 11) Y TRANSPORTISTAS VERIFICADOS
+// ============================================================================
+
+export interface SunatVerifiedCarrier {
+  id: string;
+  label: string;
+  ruc: string;
+  razonSocial: string;
+  estadoSunat: 'ACTIVO';
+  condicionSunat: 'HABIDO';
+  domicilioFiscal: string;
+}
+
+export const SUNAT_VERIFIED_CARRIERS: readonly SunatVerifiedCarrier[] = [
+  {
+    id: 'shalom',
+    label: 'Shalom',
+    ruc: '20512528458',
+    razonSocial: 'SHALOM EMPRESARIAL S.A.C.',
+    estadoSunat: 'ACTIVO',
+    condicionSunat: 'HABIDO',
+    domicilioFiscal: 'Av. México Nro. 1187, La Victoria, Lima',
+  },
+  {
+    id: 'olva',
+    label: 'Olva Courier',
+    ruc: '20100686814',
+    razonSocial: 'OLVA COURIER S.A.C.',
+    estadoSunat: 'ACTIVO',
+    condicionSunat: 'HABIDO',
+    domicilioFiscal: 'Av. Gral. Álvarez de Arenales Nro. 1775, Lince, Lima',
+  },
+  {
+    id: 'marvisur',
+    label: 'Marvisur',
+    ruc: '20498189637',
+    razonSocial: 'AREQUIPA EXPRESO MARVISUR E.I.R.L.',
+    estadoSunat: 'ACTIVO',
+    condicionSunat: 'HABIDO',
+    domicilioFiscal: 'Cal. Garci Carbajal Nro. 511, Urb. IV Centenario, Arequipa',
+  },
+] as const;
+
+/**
+ * Validates a Peruvian SUNAT RUC using prefix rules (10, 15, 16, 17, 20)
+ * and the official SUNAT Modulo-11 check digit algorithm.
+ */
+export function isValidPeruvianRuc(rawRuc: string): boolean {
+  const ruc = (rawRuc || '').replace(/\D/g, '');
+  if (!/^\d{11}$/.test(ruc)) return false;
+  const prefix = ruc.slice(0, 2);
+  if (!['10', '15', '16', '17', '20'].includes(prefix)) return false;
+
+  const weights = [5, 4, 3, 2, 7, 6, 5, 4, 3, 2];
+  let sum = 0;
+  for (let i = 0; i < 10; i += 1) {
+    sum += Number(ruc[i]) * weights[i];
+  }
+  const remainder = 11 - (sum % 11);
+  const expectedDigit = remainder === 10 ? 0 : remainder === 11 ? 1 : remainder;
+  return Number(ruc[10]) === expectedDigit;
+}
+
+export function findVerifiedSunatCarrierByRuc(rawRuc: string): SunatVerifiedCarrier | null {
+  const clean = (rawRuc || '').replace(/\D/g, '');
+  if (!clean) return null;
+  return SUNAT_VERIFIED_CARRIERS.find((c) => c.ruc === clean) || null;
+}
+
+export function roundWeight3(value?: number | null): number {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0) return 0;
+  return Math.round(num * 1000) / 1000;
+}
+
+export function formatWeight3(value?: number | null): string {
+  return roundWeight3(value).toFixed(3);
+}
+
+/**
+ * Estimates a realistic default unit weight (KG) by hardware category when a
+ * catalog product does not yet have a custom peso_unitario_kg stored.
+ */
+export function getDefaultUnitWeightKg(category?: string, isService?: boolean): number {
+  if (isService) return 0;
+  const cat = (category || '').toLowerCase();
+  if (cat.includes('laptop') || cat.includes('portátil')) return 2.2;
+  if (cat.includes('impresora') || cat.includes('multifuncional')) return 5.5;
+  if (cat.includes('monitor') || cat.includes('pantalla')) return 4.2;
+  if (cat.includes('case') || cat.includes('pc') || cat.includes('gabinete') || cat.includes('ups')) return 7.5;
+  if (cat.includes('fuente') || cat.includes('placa') || cat.includes('motherboard') || cat.includes('tarjeta de video') || cat.includes('gpu')) return 1.2;
+  if (cat.includes('procesador') || cat.includes('cpu') || cat.includes('ram') || cat.includes('ssd') || cat.includes('almacenamiento') || cat.includes('disco')) return 0.25;
+  if (cat.includes('perif') || cat.includes('mouse') || cat.includes('teclado') || cat.includes('audif') || cat.includes('regalo')) return 0.35;
+  return 0.5;
+}
+
+

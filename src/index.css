@@ -154,16 +154,16 @@
   background: rgba(28, 25, 23, 0.28);
 }
 
-/* Print styling for Proforma and Ticket */
+/* Print styling for Proforma and Ticket (isolated from #mega-erp-print-root) */
 @media print {
-  body * {
+  body:not(.mega-erp-printing) * {
     visibility: hidden;
   }
-  #printable-document,
-  #printable-document * {
+  body:not(.mega-erp-printing) #printable-document,
+  body:not(.mega-erp-printing) #printable-document * {
     visibility: visible;
   }
-  #printable-document {
+  body:not(.mega-erp-printing) #printable-document {
     position: fixed;
     left: 0;
     top: 0;

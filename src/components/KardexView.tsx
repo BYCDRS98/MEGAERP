@@ -15,35 +15,46 @@ import {
   Wand2,
   Hash,
   FileSpreadsheet,
-  ShoppingCart,
   FileText,
   PackagePlus,
   Trash2,
   Building2,
-  Receipt,
   CheckCircle2,
-  Printer,
-  ArrowRight,
   Package,
-  ClipboardList,
+  Wrench,
+  Download,
+  Barcode,
+  Printer,
+  ScanBarcode,
+  Gift,
+  ArrowDownCircle,
+  ArrowUpCircle,
+  SlidersHorizontal,
 } from 'lucide-react';
+import { supabase } from '../lib/supabase';
 import {
-  collection,
-  doc,
-  runTransaction,
-  serverTimestamp,
-  updateDoc,
-} from 'firebase/firestore';
-import { db } from '../lib/firebase';
+  annulKardexMovementInSupabase,
+  annulPurchaseInSupabase,
+  createKardexMovementInSupabase,
+  deleteKardexMovementInSupabase,
+  deleteProductInSupabase,
+  ensureUniqueActiveSerials,
+  registerPurchaseInSupabase,
+  updateKardexMovementInSupabase,
+  updateProductWithSerialsInSupabase,
+} from '../lib/supabaseService';
 import {
+  COMMON_SERVICE_TEMPLATES,
   COMPROBANTE_TYPES,
   HARDWARE_CATEGORIES,
-  PAYMENT_METHODS,
+  type AlertSettings,
   type CompanyInfo,
   type CompraDoc,
-  type CompraItem,
   type CorporateLogos,
   type CotizacionDoc,
+  type KardexMovementType,
+  type MovimientoKardexDoc,
+  type ProductAuditEntry,
   type ProductoDoc,
   type RoundingRule,
   type ToastMessage,
@@ -56,30 +67,47 @@ import {
   formatPEN,
   formatRawUSD,
   formatUSD,
+  isServiceProduct,
   lookupDniOrRuc,
   parseSerialNumbers,
   toDateObj,
 } from '../lib/utils';
-import { exportQuotationToPdf, exportSaleToPdf, printSaleReceipt } from '../lib/exporters';
+import {
+  exportKardexMovementsToExcel,
+  exportProductsReportTable,
+  type TableExportFormat,
+} from '../lib/tableExporters';
+import {
+  exportBarcodeTicketsToPng,
+  exportKardexMovementsToPdf,
+  generateCode128SvgDataUrl,
+  getBarcodeFormatDimensions,
+  printBarcodeTickets,
+  type BarcodeTicketFormat,
+  type BarcodeTicketItem,
+} from '../lib/exporters';
+import {
+  BitacoraEventos,
+  buildUnifiedKardexEvents,
+  mapBitacoraEventsToExportItems,
+} from './BitacoraEventos';
 
 interface KardexViewProps {
   productos: ProductoDoc[];
   ventas: VentaDoc[];
   compras: CompraDoc[];
   cotizaciones: CotizacionDoc[];
+  movimientosKardex?: MovimientoKardexDoc[];
+  usuarios?: UsuarioDoc[];
   tipoCambio: number;
   roundingRule: RoundingRule;
   dniRucToken: string;
   currentUser: UsuarioDoc;
-  company: CompanyInfo;
-  logos: CorporateLogos;
-  pendingRestockProduct?: ProductoDoc | null;
-  onClearPendingRestock?: () => void;
-  targetTab?: 'stock' | 'ingresos' | 'ventas' | 'cotizaciones' | null;
+  company?: CompanyInfo;
+  logos?: CorporateLogos;
+  alertSettings: AlertSettings;
+  targetTab?: 'stock' | 'ingresos' | 'movimientos' | 'bitacora' | null;
   onClearTargetTab?: () => void;
-  onSellInPos?: (prod: ProductoDoc) => void;
-  onQuoteProduct?: (prod: ProductoDoc) => void;
-  onImportToPos?: (cot: CotizacionDoc) => void;
   onNotify: (toast: Omit<ToastMessage, 'id'>) => void;
 }
 
@@ -101,45 +129,186 @@ interface EntryLineDraft {
   serialesTexto: string;
 }
 
+interface SerialConflictInfo {
+  serial: string;
+  reason: 'kardex' | 'same_line' | 'other_line';
+  ownerCode?: string;
+  ownerName?: string;
+  otherLineIndex?: number;
+}
+
+/**
+ * Extracts raw normalized serial tokens without deduplicating so duplicate pastes
+ * inside a single text area are explicitly caught and flagged.
+ */
+function extractRawSerialTokens(raw: string): string[] {
+  if (!raw) return [];
+  return raw
+    .split(/[\n,;]+/)
+    .map((s) => s.trim().toUpperCase())
+    .filter(Boolean);
+}
+
 export const KardexView: React.FC<KardexViewProps> = ({
   productos,
   ventas,
   compras,
   cotizaciones,
+  movimientosKardex = [],
+  usuarios = [],
   tipoCambio,
   roundingRule,
   dniRucToken,
   currentUser,
   company,
   logos,
-  pendingRestockProduct,
-  onClearPendingRestock,
+  alertSettings,
   targetTab,
   onClearTargetTab,
-  onSellInPos,
-  onQuoteProduct,
-  onImportToPos,
   onNotify,
 }) => {
-  const [subTab, setSubTab] = useState<'stock' | 'ingresos' | 'ventas' | 'cotizaciones'>('stock');
+  const companySafe: CompanyInfo = company || {
+    nombre: 'MEGA ERP',
+    ruc: '',
+    direccion: '',
+    telefono: '',
+  };
+  const logosSafe: CorporateLogos = logos || {
+    horizontalLight: '',
+    horizontalDark: '',
+    isotipo: '',
+  };
+  const lowStockThreshold = Math.max(0, Number(alertSettings?.lowStockThreshold ?? 5));
+  const alertsEnabled = alertSettings?.lowStockNotificationsEnabled !== false;
+  const [subTab, setSubTab] = useState<'stock' | 'ingresos' | 'movimientos' | 'bitacora'>('stock');
   const [search, setSearch] = useState('');
   const [ingresosSearch, setIngresosSearch] = useState('');
-  const [salesSearch, setSalesSearch] = useState('');
-  const [salesPaymentFilter, setSalesPaymentFilter] = useState<string>('ALL');
-  const [quotesSearch, setQuotesSearch] = useState('');
-  const [quotesStatusFilter, setQuotesStatusFilter] = useState<'ALL' | 'pendiente' | 'facturada' | 'anulada'>('ALL');
-  const [filter, setFilter] = useState<'all' | 'activo' | 'low' | 'anulado'>('activo');
+  const [ingresosFilter, setIngresosFilter] = useState<'all' | 'completada' | 'anulada'>('all');
+  const [filter, setFilter] = useState<'all' | 'activo' | 'servicio' | 'low' | 'anulado'>('activo');
   const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
+
+  // Manual Kardex Movements (movimientos_kardex) state
+  const [movSearch, setMovSearch] = useState('');
+  const [movTypeFilter, setMovTypeFilter] = useState<'ALL' | KardexMovementType>('ALL');
+  const [movModalOpen, setMovModalOpen] = useState(false);
+  const [editingMovement, setEditingMovement] = useState<MovimientoKardexDoc | null>(null);
+  const [movProductId, setMovProductId] = useState('');
+  const [movTipo, setMovTipo] = useState<KardexMovementType>('ENTRADA');
+  const [movCantidad, setMovCantidad] = useState('1');
+  const [movCostoUnitario, setMovCostoUnitario] = useState('');
+  const [movMotivo, setMovMotivo] = useState('');
+  const [movReferencia, setMovReferencia] = useState('');
+  const [movSerialesTexto, setMovSerialesTexto] = useState('');
+  const [savingMovement, setSavingMovement] = useState(false);
+  const [annullingMovementId, setAnnullingMovementId] = useState<string | null>(null);
+  const [deletingMovementId, setDeletingMovementId] = useState<string | null>(null);
+  const [deletingProductId, setDeletingProductId] = useState<string | null>(null);
 
   // Modals
   const [entryModalOpen, setEntryModalOpen] = useState(false);
+  const [entryModalMode, setEntryModalMode] = useState<'productos' | 'servicios'>('productos');
   const [editModalOpen, setEditModalOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState<ProductoDoc | null>(null);
-  const [kardexProduct, setKardexProduct] = useState<ProductoDoc | null>(null);
-  const [receiptSale, setReceiptSale] = useState<VentaDoc | null>(null);
+  const [kardexProductId, setKardexProductId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [voidingCompraId, setVoidingCompraId] = useState<string | null>(null);
-  const [voidingVentaId, setVoidingVentaId] = useState<string | null>(null);
+  const [voidModalTarget, setVoidModalTarget] = useState<
+    { type: 'producto'; item: ProductoDoc } | { type: 'compra'; item: CompraDoc } | null
+  >(null);
+  const [voidReason, setVoidReason] = useState('');
+  const [voidSubmitting, setVoidSubmitting] = useState(false);
+
+  // Scanner quick-input drafts per entry line (for barcode gun scanning on qty > 1)
+  const [scannerInputDrafts, setScannerInputDrafts] = useState<Record<string, string>>({});
+
+  // Barcode Ticket Print / PNG Export Modal state
+  const [barcodeModalProduct, setBarcodeModalProduct] = useState<ProductoDoc | null>(null);
+  const [barcodeMode, setBarcodeMode] = useState<'sku' | 'serials'>('sku');
+  const [barcodeCopies, setBarcodeCopies] = useState('1');
+  const [barcodeSelectedSerials, setBarcodeSelectedSerials] = useState<string[]>([]);
+  const [barcodeFormat, setBarcodeFormat] = useState<BarcodeTicketFormat>('50x25');
+  const [barcodeCustomWidthMm, setBarcodeCustomWidthMm] = useState('50');
+  const [barcodeCustomHeightMm, setBarcodeCustomHeightMm] = useState('25');
+  const [barcodeShowPrice, setBarcodeShowPrice] = useState(true);
+
+  const activeBarcodeCustomDims = useMemo(
+    () => ({
+      widthMm: Math.max(25, Math.min(210, parseFloat(barcodeCustomWidthMm) || 50)),
+      heightMm: Math.max(15, Math.min(297, parseFloat(barcodeCustomHeightMm) || 25)),
+    }),
+    [barcodeCustomWidthMm, barcodeCustomHeightMm]
+  );
+
+  const activeBarcodeDims = useMemo(
+    () => getBarcodeFormatDimensions(barcodeFormat, activeBarcodeCustomDims),
+    [barcodeFormat, activeBarcodeCustomDims]
+  );
+
+  const openBarcodeModal = (prod: ProductoDoc) => {
+    const productSerials = prod.seriales || [];
+    setBarcodeModalProduct(prod);
+    setBarcodeMode(productSerials.length > 0 ? 'sku' : 'sku');
+    setBarcodeCopies(String(Math.max(1, Math.min(20, Number(prod.stock_actual) || 1))));
+    setBarcodeSelectedSerials([...productSerials]);
+    setBarcodeShowPrice(true);
+  };
+
+  const barcodePreviewTickets = useMemo<BarcodeTicketItem[]>(() => {
+    if (!barcodeModalProduct) return [];
+    const subtitle = [barcodeModalProduct.marca, barcodeModalProduct.categoria]
+      .filter(Boolean)
+      .join(' · ');
+    if (barcodeMode === 'serials' && barcodeSelectedSerials.length > 0) {
+      return barcodeSelectedSerials.map((sn) => ({
+        code: sn,
+        codeLabel: `SKU ${barcodeModalProduct.cod_prod}`,
+        productName: barcodeModalProduct.producto,
+        subtitle,
+        pricePen: barcodeModalProduct.precio_venta,
+        showPrice: barcodeShowPrice,
+      }));
+    }
+    const copies = Math.max(1, Math.min(50, parseInt(barcodeCopies, 10) || 1));
+    return Array.from({ length: copies }, () => ({
+      code: barcodeModalProduct.cod_prod,
+      codeLabel: barcodeModalProduct.modelo ? `Serie ${barcodeModalProduct.modelo}` : undefined,
+      productName: barcodeModalProduct.producto,
+      subtitle,
+      pricePen: barcodeModalProduct.precio_venta,
+      showPrice: barcodeShowPrice,
+    }));
+  }, [barcodeModalProduct, barcodeMode, barcodeCopies, barcodeSelectedSerials, barcodeShowPrice]);
+
+  const firstBarcodePreviewUrl = useMemo(() => {
+    const first = barcodePreviewTickets[0];
+    if (!first) return '';
+    return generateCode128SvgDataUrl(first.code, {
+      width: 1.7,
+      height: 46,
+      fontSize: 12,
+      displayValue: true,
+    });
+  }, [barcodePreviewTickets]);
+
+  const [kardexModalSection, setKardexModalSection] = useState<'split' | 'stock' | 'historial'>('split');
+  const kardexProduct = useMemo(
+    () => (kardexProductId ? productos.find((p) => p.id === kardexProductId) || null : null),
+    [kardexProductId, productos]
+  );
+  const setKardexProduct = (prod: ProductoDoc | null) => {
+    setKardexProductId(prod ? prod.id : null);
+    if (prod) setKardexModalSection('split');
+  };
+
+  // Internal service registration state inside Ingreso de Productos modal
+  const [srvCode, setSrvCode] = useState('');
+  const [srvNombre, setSrvNombre] = useState('');
+  const [srvPrecioVenta, setSrvPrecioVenta] = useState('');
+  const [srvCostoRef, setSrvCostoRef] = useState('0');
+  const [srvDescripcion, setSrvDescripcion] = useState('');
+  const [savingService, setSavingService] = useState(false);
+  const [updatingSrvId, setUpdatingSrvId] = useState<string | null>(null);
+  const [srvPriceDrafts, setSrvPriceDrafts] = useState<Record<string, string>>({});
 
   // Supplier / Multi-product entry header state
   const [proveedorRuc, setProveedorRuc] = useState('');
@@ -165,6 +334,7 @@ export const KardexView: React.FC<KardexViewProps> = ({
   const [editSerieComprobante, setEditSerieComprobante] = useState('');
   const [editFechaCompra, setEditFechaCompra] = useState(() => new Date().toISOString().slice(0, 10));
   const [editSerialesTexto, setEditSerialesTexto] = useState('');
+  const [editEsRegalo, setEditEsRegalo] = useState(false);
 
   const activeProducts = useMemo(
     () =>
@@ -173,6 +343,22 @@ export const KardexView: React.FC<KardexViewProps> = ({
         .sort((a, b) => (a.cod_prod || '').localeCompare(b.cod_prod || '')),
     [productos]
   );
+
+  const registeredServices = useMemo(
+    () =>
+      productos
+        .filter((p) => p.estado !== 'anulado' && isServiceProduct(p))
+        .sort((a, b) => (a.producto || '').localeCompare(b.producto || '')),
+    [productos]
+  );
+
+  const generateNextServiceCode = () => {
+    const existingNums = productos
+      .filter((p) => /^SRV-\d+$/i.test(p.cod_prod || ''))
+      .map((p) => parseInt((p.cod_prod || '').replace(/\D/g, ''), 10) || 0);
+    const nextNum = (existingNums.length > 0 ? Math.max(...existingNums) : 0) + 1;
+    return `SRV-${String(nextNum).padStart(4, '0')}`;
+  };
 
   // Known suppliers derived from past purchases & products
   const frequentSuppliers = useMemo(() => {
@@ -302,6 +488,7 @@ export const KardexView: React.FC<KardexViewProps> = ({
   };
 
   const openSupplierEntryModal = (prefillProduct?: ProductoDoc | null) => {
+    setEntryModalMode('productos');
     setProveedorRuc('');
     setProveedorNombre(prefillProduct?.proveedor || '');
     setTipoComprobante(prefillProduct?.tipo_comprobante || COMPROBANTE_TYPES[0]);
@@ -312,7 +499,150 @@ export const KardexView: React.FC<KardexViewProps> = ({
     } else {
       setEntryLines([createBlankEntryLine(0)]);
     }
+    setSrvCode(generateNextServiceCode());
+    setSrvNombre('');
+    setSrvPrecioVenta('');
+    setSrvCostoRef('0');
+    setSrvDescripcion('');
     setEntryModalOpen(true);
+  };
+
+  const handleSaveServiceEntry = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = srvNombre.trim();
+    const cleanCode = (srvCode.trim() || generateNextServiceCode()).toUpperCase();
+    const priceNum = parseFloat(srvPrecioVenta);
+    const costNum = Math.max(0, parseFloat(srvCostoRef) || 0);
+
+    if (!cleanName) {
+      onNotify({
+        type: 'error',
+        title: 'Nombre requerido',
+        message: 'Ingresa el nombre del servicio técnico.',
+      });
+      return;
+    }
+    if (!Number.isFinite(priceNum) || priceNum < 0) {
+      onNotify({
+        type: 'error',
+        title: 'Precio inválido',
+        message: 'Ingresa un precio de venta válido en Soles.',
+      });
+      return;
+    }
+    const duplicate = productos.find(
+      (p) => p.estado !== 'anulado' && (p.cod_prod || '').toUpperCase() === cleanCode
+    );
+    if (duplicate) {
+      onNotify({
+        type: 'error',
+        title: 'Código duplicado',
+        message: `Ya existe un ítem registrado con el código ${cleanCode}.`,
+      });
+      return;
+    }
+
+    setSavingService(true);
+    try {
+      const finalPrice = Math.round(priceNum * 100) / 100;
+      const finalCost = Math.round(costNum * 100) / 100;
+      const createAudit: ProductAuditEntry = {
+        id: `aud-srv-${Date.now()}`,
+        fecha: new Date().toISOString(),
+        accion: 'creacion',
+        autor_id: currentUser.uid,
+        autor_nombre: currentUser.nombre,
+        precio_nuevo: finalPrice,
+        costo_nuevo: finalCost,
+        detalles: `Servicio técnico registrado en catálogo (${cleanCode})`,
+      };
+      const { error: srvErr } = await supabase.from('productos').insert({
+        cod_prod: cleanCode,
+        codigo_barras: cleanCode,
+        producto: cleanName,
+        tipo: 'servicio',
+        categoria: 'Servicios Técnicos',
+        marca: 'Servicio Técnico',
+        modelo: '',
+        stock_actual: 0,
+        stock_minimo: 0,
+        costo_compra: finalCost,
+        precio_venta: finalPrice,
+        estado: 'activo',
+        especificaciones: srvDescripcion.trim(),
+        historial_estados: [createAudit],
+      });
+      if (srvErr) throw srvErr;
+
+      onNotify({
+        type: 'success',
+        title: 'Servicio registrado en catálogo',
+        message: `${cleanCode} · ${cleanName} (${formatPEN(finalPrice)})`,
+      });
+      setSrvCode(generateNextServiceCode());
+      setSrvNombre('');
+      setSrvPrecioVenta('');
+      setSrvCostoRef('0');
+      setSrvDescripcion('');
+    } catch (err) {
+      onNotify({
+        type: 'error',
+        title: 'Error al registrar servicio',
+        message: err instanceof Error ? err.message : 'No se pudo guardar el servicio.',
+      });
+    } finally {
+      setSavingService(false);
+    }
+  };
+
+  const handleQuickUpdateServicePrice = async (srv: ProductoDoc) => {
+    const raw = srvPriceDrafts[srv.id];
+    const parsed = parseFloat(raw ?? String(srv.precio_venta));
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      onNotify({
+        type: 'error',
+        title: 'Precio inválido',
+        message: 'Ingresa un monto válido mayor o igual a 0.',
+      });
+      return;
+    }
+    setUpdatingSrvId(srv.id);
+    try {
+      const finalPrice = Math.round(parsed * 100) / 100;
+      const prevPrice = Number(srv.precio_venta) || 0;
+      const patch: Record<string, unknown> = {
+        precio_venta: finalPrice,
+        updated_at: new Date().toISOString(),
+      };
+      if (Math.abs(finalPrice - prevPrice) >= 0.005) {
+        const priceAudit: ProductAuditEntry = {
+          id: `aud-pr-${Date.now()}`,
+          fecha: new Date().toISOString(),
+          accion: 'edicion_precio',
+          autor_id: currentUser.uid,
+          autor_nombre: currentUser.nombre,
+          precio_anterior: prevPrice,
+          precio_nuevo: finalPrice,
+          detalles: `Actualización de tarifa de servicio: ${formatPEN(prevPrice)} → ${formatPEN(finalPrice)}`,
+        };
+        patch.historial_estados = [priceAudit, ...(srv.historial_estados || [])];
+      }
+      const { error: updErr } = await supabase.from('productos').update(patch).eq('id', srv.id);
+      if (updErr) throw updErr;
+      onNotify({
+        type: 'success',
+        title: 'Precio actualizado',
+        message: `${srv.producto}: ${formatPEN(finalPrice)}`,
+      });
+    } catch (err) {
+      onNotify({
+        type: 'error',
+        title: 'No se pudo actualizar el precio',
+        message: err instanceof Error ? err.message : 'Intenta nuevamente.',
+      });
+    } finally {
+      setUpdatingSrvId(null);
+    }
   };
 
   // Sync external targetTab from App (e.g. clicking purchase in Dashboard)
@@ -322,21 +652,16 @@ export const KardexView: React.FC<KardexViewProps> = ({
     onClearTargetTab?.();
   }, [targetTab, onClearTargetTab]);
 
-  // Sync external restock trigger from Dashboard or POS
-  useEffect(() => {
-    if (!pendingRestockProduct) return;
-    setSubTab('stock');
-    openSupplierEntryModal(pendingRestockProduct);
-    onClearPendingRestock?.();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingRestockProduct]);
-
   const filteredProducts = useMemo(() => {
     return productos
       .filter((p) => {
+        const isSrv = isServiceProduct(p);
         if (filter === 'activo') return p.estado !== 'anulado';
+        if (filter === 'servicio') return p.estado !== 'anulado' && isSrv;
         if (filter === 'anulado') return p.estado === 'anulado';
-        if (filter === 'low') return p.estado !== 'anulado' && Number(p.stock_actual) <= 5;
+        if (filter === 'low') {
+          return p.estado !== 'anulado' && !isSrv && Number(p.stock_actual) <= lowStockThreshold;
+        }
         return true;
       })
       .filter((p) => {
@@ -344,8 +669,9 @@ export const KardexView: React.FC<KardexViewProps> = ({
         return (p.categoria || 'Otros') === categoryFilter;
       })
       .filter((p) => {
-        if (!search.trim()) return true;
-        const q = search.toLowerCase();
+        const trimmed = search.trim();
+        if (!trimmed) return true;
+        const q = trimmed.toLowerCase();
         return (
           (p.cod_prod || '').toLowerCase().includes(q) ||
           (p.producto || '').toLowerCase().includes(q) ||
@@ -357,11 +683,13 @@ export const KardexView: React.FC<KardexViewProps> = ({
         );
       })
       .sort((a, b) => (a.cod_prod || '').localeCompare(b.cod_prod || ''));
-  }, [productos, filter, categoryFilter, search]);
+  }, [productos, filter, categoryFilter, search, lowStockThreshold]);
 
   const filteredCompras = useMemo(() => {
     return compras
       .filter((c) => {
+        if (ingresosFilter === 'completada' && c.estado === 'anulada') return false;
+        if (ingresosFilter === 'anulada' && c.estado !== 'anulada') return false;
         if (!ingresosSearch.trim()) return true;
         const q = ingresosSearch.toLowerCase();
         return (
@@ -369,6 +697,7 @@ export const KardexView: React.FC<KardexViewProps> = ({
           (c.proveedor_ruc || '').toLowerCase().includes(q) ||
           (c.serie_comprobante || '').toLowerCase().includes(q) ||
           (c.tipo_comprobante || '').toLowerCase().includes(q) ||
+          (c.motivo_anulacion || '').toLowerCase().includes(q) ||
           (c.items || []).some(
             (it) =>
               (it.cod_prod || '').toLowerCase().includes(q) ||
@@ -378,19 +707,28 @@ export const KardexView: React.FC<KardexViewProps> = ({
         );
       })
       .sort((a, b) => toDateObj(b.fecha).getTime() - toDateObj(a.fecha).getTime());
-  }, [compras, ingresosSearch]);
+  }, [compras, ingresosSearch, ingresosFilter]);
+
+  const voidedComprasCount = useMemo(
+    () => compras.filter((c) => c.estado === 'anulada').length,
+    [compras]
+  );
 
   const stats = useMemo(() => {
     const active = productos.filter((p) => p.estado !== 'anulado');
-    const critical2 = active.filter((p) => Number(p.stock_actual) <= 2).length;
-    const lowStock = active.filter((p) => Number(p.stock_actual) <= 5).length;
-    const totalUnits = active.reduce((acc, p) => acc + (Number(p.stock_actual) || 0), 0);
-    const valuation = active.reduce(
+    const voidedCount = productos.filter((p) => p.estado === 'anulado').length;
+    const physicalActive = active.filter((p) => !isServiceProduct(p));
+    const critical2 = physicalActive.filter((p) => Number(p.stock_actual) <= 2).length;
+    const lowStock = physicalActive.filter(
+      (p) => Number(p.stock_actual) <= lowStockThreshold
+    ).length;
+    const totalUnits = physicalActive.reduce((acc, p) => acc + (Number(p.stock_actual) || 0), 0);
+    const valuation = physicalActive.reduce(
       (acc, p) => acc + (Number(p.stock_actual) || 0) * (Number(p.costo_compra) || 0),
       0
     );
-    return { activeCount: active.length, critical2, lowStock, totalUnits, valuation };
-  }, [productos]);
+    return { activeCount: active.length, voidedCount, critical2, lowStock, totalUnits, valuation };
+  }, [productos, lowStockThreshold]);
 
   const productRelations = useMemo(() => {
     const map = new Map<
@@ -431,59 +769,77 @@ export const KardexView: React.FC<KardexViewProps> = ({
     return map;
   }, [compras, ventas, cotizaciones]);
 
-  const productByCode = useMemo(() => {
-    const map = new Map<string, ProductoDoc>();
-    for (const p of productos) map.set(p.cod_prod, p);
-    return map;
-  }, [productos]);
+  const handleExportProductsReport = (format: TableExportFormat) => {
+    if (filteredProducts.length === 0) {
+      onNotify({
+        type: 'warning',
+        title: 'Sin datos para exportar',
+        message: 'No hay productos visibles con los filtros actuales.',
+      });
+      return;
+    }
+    try {
+      const soldMap = new Map<string, number>();
+      productRelations.forEach((rel, code) => {
+        soldMap.set(code, rel.sold);
+      });
+      exportProductsReportTable(filteredProducts, tipoCambio, format, soldMap);
+      onNotify({
+        type: 'success',
+        title: format === 'xlsx' ? 'Excel generado' : 'CSV generado',
+        message: `Se exportaron ${filteredProducts.length} registro(s) del Reporte de Productos.`,
+      });
+    } catch (err) {
+      onNotify({
+        type: 'error',
+        title: 'Error al exportar',
+        message: err instanceof Error ? err.message : 'No se pudo generar el archivo.',
+      });
+    }
+  };
 
-  const quoteNumberById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const c of cotizaciones) map.set(c.id, c.numero_cotizacion);
-    return map;
-  }, [cotizaciones]);
-
-  const filteredSales = useMemo(() => {
-    return ventas
-      .filter((v) => {
-        if (salesPaymentFilter !== 'ALL' && (v.metodo_pago || 'Efectivo') !== salesPaymentFilter) {
-          return false;
-        }
-        if (!salesSearch.trim()) return true;
-        const q = salesSearch.toLowerCase();
-        return (
-          (v.cliente_nombre || '').toLowerCase().includes(q) ||
-          (v.cliente_dni || '').toLowerCase().includes(q) ||
-          (v.metodo_pago || '').toLowerCase().includes(q) ||
-          (v.codigo_transaccion || '').toLowerCase().includes(q) ||
-          v.id.toLowerCase().includes(q)
-        );
-      })
-      .sort((a, b) => toDateObj(b.fecha).getTime() - toDateObj(a.fecha).getTime());
-  }, [ventas, salesSearch, salesPaymentFilter]);
-
-  const filteredSalesTotal = useMemo(
-    () =>
-      filteredSales
-        .filter((v) => v.estado !== 'anulada')
-        .reduce((acc, v) => acc + (Number(v.total) || 0), 0),
-    [filteredSales]
-  );
-
-  const filteredCotizaciones = useMemo(() => {
-    return cotizaciones
-      .filter((c) => (quotesStatusFilter === 'ALL' ? true : c.estado === quotesStatusFilter))
-      .filter((c) => {
-        if (!quotesSearch.trim()) return true;
-        const q = quotesSearch.toLowerCase();
-        return (
-          (c.numero_cotizacion || '').toLowerCase().includes(q) ||
-          (c.cliente_nombre || '').toLowerCase().includes(q) ||
-          (c.cliente_doc || '').toLowerCase().includes(q)
-        );
-      })
-      .sort((a, b) => toDateObj(b.fecha).getTime() - toDateObj(a.fecha).getTime());
-  }, [cotizaciones, quotesSearch, quotesStatusFilter]);
+  const handleExportAllKardexMovements = (format: 'xlsx' | 'pdf') => {
+    const events = buildUnifiedKardexEvents({
+      productos,
+      compras,
+      ventas,
+      usuarios,
+    });
+    if (events.length === 0) {
+      onNotify({
+        type: 'warning',
+        title: 'Sin movimientos en Kardex',
+        message: 'Aún no existen movimientos registrados para exportar.',
+      });
+      return;
+    }
+    try {
+      const items = mapBitacoraEventsToExportItems(events);
+      if (format === 'xlsx') {
+        const res = exportKardexMovementsToExcel(items);
+        onNotify({
+          type: 'success',
+          title: 'Excel de movimientos generado',
+          message: `${res.count} movimiento(s) del Kardex exportados en ${res.filename}`,
+        });
+      } else {
+        const res = exportKardexMovementsToPdf(items, companySafe, logosSafe, {
+          scopeLabel: 'Kardex General (Todos los productos)',
+        });
+        onNotify({
+          type: 'success',
+          title: 'PDF detallado del Kardex generado',
+          message: `${res.count} movimiento(s) exportados en ${res.filename}`,
+        });
+      }
+    } catch (err) {
+      onNotify({
+        type: 'error',
+        title: 'Error al exportar Kardex',
+        message: err instanceof Error ? err.message : 'Intenta nuevamente.',
+      });
+    }
+  };
 
   const entrySummary = useMemo(() => {
     let totalUnits = 0;
@@ -510,6 +866,91 @@ export const KardexView: React.FC<KardexViewProps> = ({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [entryLines, tipoCambio, roundingRule]);
+
+  // Global index of every serial number currently ACTIVE in the Kardex
+  const activeSerialOwnerMap = useMemo(() => {
+    const map = new Map<string, ProductoDoc>();
+    for (const p of productos) {
+      if (p.estado === 'anulado' || isServiceProduct(p)) continue;
+      for (const rawSn of p.seriales || []) {
+        const sn = rawSn.trim().toUpperCase();
+        if (sn && !map.has(sn)) {
+          map.set(sn, p);
+        }
+      }
+    }
+    return map;
+  }, [productos]);
+
+  // Real-time duplicate serial validation across all lines of the inventory entry form
+  const entrySerialValidation = useMemo(() => {
+    const byLine = new Map<
+      string,
+      {
+        conflicts: SerialConflictInfo[];
+        conflictSet: Set<string>;
+      }
+    >();
+    const firstSeenInVoucher = new Map<string, { lineKey: string; lineIndex: number }>();
+    let totalConflicts = 0;
+
+    entryLines.forEach((line, idx) => {
+      const qty = Math.max(0, parseInt(line.cantidad, 10) || 0);
+      const rawTokens =
+        qty === 1
+          ? line.modelo.trim()
+            ? [line.modelo.trim().toUpperCase()]
+            : extractRawSerialTokens(line.serialesTexto).slice(0, 1)
+          : extractRawSerialTokens(line.serialesTexto);
+
+      const conflicts: SerialConflictInfo[] = [];
+      const conflictSet = new Set<string>();
+      const seenInThisLine = new Set<string>();
+
+      for (const sn of rawTokens) {
+        if (seenInThisLine.has(sn)) {
+          if (!conflicts.some((c) => c.serial === sn && c.reason === 'same_line')) {
+            conflicts.push({ serial: sn, reason: 'same_line' });
+          }
+          conflictSet.add(sn);
+          continue;
+        }
+        seenInThisLine.add(sn);
+
+        const activeOwner = activeSerialOwnerMap.get(sn);
+        if (activeOwner) {
+          conflicts.push({
+            serial: sn,
+            reason: 'kardex',
+            ownerCode: activeOwner.cod_prod,
+            ownerName: activeOwner.producto,
+          });
+          conflictSet.add(sn);
+        } else {
+          const prevInVoucher = firstSeenInVoucher.get(sn);
+          if (prevInVoucher && prevInVoucher.lineKey !== line.key) {
+            conflicts.push({
+              serial: sn,
+              reason: 'other_line',
+              otherLineIndex: prevInVoucher.lineIndex + 1,
+            });
+            conflictSet.add(sn);
+          } else if (!prevInVoucher) {
+            firstSeenInVoucher.set(sn, { lineKey: line.key, lineIndex: idx });
+          }
+        }
+      }
+
+      totalConflicts += conflicts.length;
+      byLine.set(line.key, { conflicts, conflictSet });
+    });
+
+    return {
+      byLine,
+      totalConflicts,
+      hasDuplicates: totalConflicts > 0,
+    };
+  }, [entryLines, activeSerialOwnerMap]);
 
   const handleLookupSupplierRuc = async () => {
     const clean = proveedorRuc.replace(/\D/g, '');
@@ -603,6 +1044,120 @@ export const KardexView: React.FC<KardexViewProps> = ({
     setEntryLines((prev) => (prev.length > 1 ? prev.filter((l) => l.key !== key) : prev));
   };
 
+  const handleScanOrAddSerialToLine = (line: EntryLineDraft, rawInput: string) => {
+    const cleaned = rawInput.trim().toUpperCase();
+    if (!cleaned) return;
+
+    const activeOwner = activeSerialOwnerMap.get(cleaned);
+    if (activeOwner) {
+      onNotify({
+        type: 'error',
+        title: 'Serie ya existe en el Kardex',
+        message: `La serie "${cleaned}" ya está activa en ${activeOwner.cod_prod} · ${activeOwner.producto}. No se permiten duplicados activos.`,
+      });
+      setScannerInputDrafts((prev) => ({ ...prev, [line.key]: '' }));
+      return;
+    }
+
+    const existing = parseSerialNumbers(line.serialesTexto);
+    if (existing.includes(cleaned)) {
+      onNotify({
+        type: 'error',
+        title: 'Serie duplicada en este producto',
+        message: `La serie "${cleaned}" ya fue ingresada en este lote.`,
+      });
+      setScannerInputDrafts((prev) => ({ ...prev, [line.key]: '' }));
+      return;
+    }
+
+    const otherLineIdx = entryLines.findIndex((other) => {
+      if (other.key === line.key) return false;
+      const otherQty = Math.max(0, parseInt(other.cantidad, 10) || 0);
+      const otherSerials =
+        otherQty === 1
+          ? other.modelo.trim()
+            ? [other.modelo.trim().toUpperCase()]
+            : parseSerialNumbers(other.serialesTexto).slice(0, 1)
+          : parseSerialNumbers(other.serialesTexto);
+      return otherSerials.includes(cleaned);
+    });
+    if (otherLineIdx !== -1) {
+      onNotify({
+        type: 'error',
+        title: 'Serie duplicada en el comprobante',
+        message: `La serie "${cleaned}" ya fue asignada al Producto #${otherLineIdx + 1} de este mismo ingreso.`,
+      });
+      setScannerInputDrafts((prev) => ({ ...prev, [line.key]: '' }));
+      return;
+    }
+
+    const nextList = [...existing, cleaned];
+    updateEntryLine(line.key, {
+      serialesTexto: nextList.join('\n'),
+      modelo: nextList[0] || line.modelo,
+    });
+    setScannerInputDrafts((prev) => ({ ...prev, [line.key]: '' }));
+  };
+
+  const handleGenerateMissingSerialsForLine = (line: EntryLineDraft, targetQty: number) => {
+    const qty = Math.max(1, Math.min(targetQty || 1, 100));
+    const existing = parseSerialNumbers(line.serialesTexto);
+    const cleanSku = (line.cod_prod || 'ITEM')
+      .replace(/[^A-Za-z0-9]/g, '')
+      .slice(0, 8)
+      .toUpperCase();
+    const stamp = `${Date.now().toString().slice(-4)}${Math.floor(10 + Math.random() * 89)}`;
+
+    // Collect all serials already used across Kardex + other lines so generated serials are strictly unique
+    const reservedSerials = new Set<string>(activeSerialOwnerMap.keys());
+    for (const other of entryLines) {
+      if (other.key === line.key) continue;
+      for (const sn of parseSerialNumbers(other.serialesTexto)) {
+        reservedSerials.add(sn);
+      }
+      if (other.modelo.trim()) reservedSerials.add(other.modelo.trim().toUpperCase());
+    }
+
+    const nextUniqueSerial = (startSeq: number): { serial: string; nextSeq: number } => {
+      let seq = startSeq;
+      let candidate = `SN-${cleanSku}-${stamp}-${String(seq).padStart(2, '0')}`;
+      while (reservedSerials.has(candidate)) {
+        seq += 1;
+        candidate = `SN-${cleanSku}-${stamp}-${String(seq).padStart(2, '0')}`;
+      }
+      reservedSerials.add(candidate);
+      return { serial: candidate, nextSeq: seq + 1 };
+    };
+
+    if (qty === 1) {
+      const { serial } = nextUniqueSerial(1);
+      updateEntryLine(line.key, { modelo: serial, serialesTexto: serial });
+      return;
+    }
+
+    const nextSet = new Set(existing.filter((sn) => !reservedSerials.has(sn)));
+    nextSet.forEach((sn) => reservedSerials.add(sn));
+    let seq = 1;
+    while (nextSet.size < qty) {
+      const res = nextUniqueSerial(seq);
+      nextSet.add(res.serial);
+      seq = res.nextSeq;
+    }
+    const finalList = Array.from(nextSet);
+    updateEntryLine(line.key, {
+      serialesTexto: finalList.join('\n'),
+      modelo: finalList[0] || '',
+    });
+  };
+
+  const handleRemoveSerialFromLine = (line: EntryLineDraft, serialToRemove: string) => {
+    const nextList = parseSerialNumbers(line.serialesTexto).filter((sn) => sn !== serialToRemove);
+    updateEntryLine(line.key, {
+      serialesTexto: nextList.join('\n'),
+      modelo: nextList[0] || '',
+    });
+  };
+
   const handleSubmitSupplierEntry = async (e: React.FormEvent) => {
     e.preventDefault();
     if (entryLines.length === 0) return;
@@ -634,7 +1189,15 @@ export const KardexView: React.FC<KardexViewProps> = ({
       const calc = computeLinePricing(line.costoUsdBase, line.margenPct, line.igvPct);
       const rawPrecio = parseFloat(line.precioVenta) || calc.precioReferencialPen;
       const finalPrecio = applyRoundingRule(rawPrecio, roundingRule);
-      const serials = parseSerialNumbers(line.serialesTexto);
+      const rawBatchTokens = extractRawSerialTokens(line.serialesTexto);
+      const parsedBatchSerials = parseSerialNumbers(line.serialesTexto);
+      const singleSerieClean = line.modelo.trim().toUpperCase();
+      const serials =
+        qty === 1
+          ? singleSerieClean
+            ? [singleSerieClean]
+            : parsedBatchSerials.slice(0, 1)
+          : parsedBatchSerials;
 
       if (!cleanCode || !cleanName) {
         onNotify({
@@ -652,11 +1215,36 @@ export const KardexView: React.FC<KardexViewProps> = ({
         });
         return;
       }
-      if (!Number.isFinite(finalPrecio) || finalPrecio <= 0) {
+      if (qty > 1 && rawBatchTokens.length !== parsedBatchSerials.length) {
+        const seenToken = new Set<string>();
+        const repeated = rawBatchTokens.find((sn) => {
+          if (seenToken.has(sn)) return true;
+          seenToken.add(sn);
+          return false;
+        });
+        onNotify({
+          type: 'error',
+          title: `Serie repetida en ${cleanCode}`,
+          message: `La serie "${repeated}" está duplicada dentro del mismo lote. Cada unidad debe tener un S/N único.`,
+        });
+        return;
+      }
+      if (qty > 1 && serials.length < qty) {
+        onNotify({
+          type: 'error',
+          title: `Faltan series en ${cleanCode}`,
+          message: `Ingresaste ${qty} unidades y solo hay ${serials.length} serie(s). Escanéalas, escríbelas en el campo de series o haz clic en "Generar ${qty} series".`,
+        });
+        return;
+      }
+      const isGiftLine = line.categoria === 'Regalos';
+      if (!Number.isFinite(finalPrecio) || (isGiftLine ? finalPrecio < 0 : finalPrecio <= 0)) {
         onNotify({
           type: 'error',
           title: `Precio de venta inválido en ${cleanCode}`,
-          message: 'Ingresa un Costo Base USD o un Precio Venta S/ válido.',
+          message: isGiftLine
+            ? 'Ingresa un Precio Venta S/ mayor o igual a 0.'
+            : 'Ingresa un Costo Base USD o un Precio Venta S/ válido.',
         });
         return;
       }
@@ -680,7 +1268,10 @@ export const KardexView: React.FC<KardexViewProps> = ({
       }
 
       preparedLines.push({
-        line,
+        line: {
+          ...line,
+          modelo: serials[0] || singleSerieClean,
+        },
         cleanCode,
         cleanName,
         qty,
@@ -693,138 +1284,59 @@ export const KardexView: React.FC<KardexViewProps> = ({
       });
     }
 
+    // Strict client-side uniqueness check across Kardex active inventory + across voucher lines
+    const voucherSerialSeen = new Map<string, string>();
+    for (const item of preparedLines) {
+      for (const sn of item.serials) {
+        const activeOwner = activeSerialOwnerMap.get(sn);
+        if (activeOwner) {
+          onNotify({
+            type: 'error',
+            title: 'Serie duplicada en Kardex',
+            message: `La serie "${sn}" ya existe activa en el sistema (${activeOwner.cod_prod} · ${activeOwner.producto}). Corrige o elimina la serie duplicada antes de registrar.`,
+          });
+          return;
+        }
+        const prevProd = voucherSerialSeen.get(sn);
+        if (prevProd) {
+          onNotify({
+            type: 'error',
+            title: 'Serie repetida en el comprobante',
+            message: `La serie "${sn}" aparece más de una vez en este ingreso (${prevProd} y ${item.cleanCode}). Cada serie debe ser única.`,
+          });
+          return;
+        }
+        voucherSerialSeen.set(sn, item.cleanCode);
+      }
+    }
+
     setSaving(true);
     try {
-      await runTransaction(db, async (tx) => {
-        // Phase 1: Read all existing matched products first
-        const existingSnapshots = new Map<
-          string,
-          { ref: ReturnType<typeof doc>; data: ProductoDoc }
-        >();
-        for (const item of preparedLines) {
-          if (item.matchedProduct && !existingSnapshots.has(item.matchedProduct.id)) {
-            const prodRef = doc(db, 'productos', item.matchedProduct.id);
-            const snap = await tx.get(prodRef);
-            if (snap.exists()) {
-              existingSnapshots.set(item.matchedProduct.id, {
-                ref: prodRef,
-                data: { id: snap.id, ...(snap.data() as Omit<ProductoDoc, 'id'>) },
-              });
-            }
-          }
-        }
-
-        // Track cumulative updates if the same existing product appears twice in the voucher
-        const workingState = new Map<string, ProductoDoc>();
-        existingSnapshots.forEach((v, k) => workingState.set(k, { ...v.data }));
-
-        const compraItems: CompraItem[] = [];
-        let totalVoucherPen = 0;
-
-        // Phase 2: Perform writes (update existing or create new)
-        for (const item of preparedLines) {
-          let productIdFinal = '';
-
-          if (item.matchedProduct && existingSnapshots.has(item.matchedProduct.id)) {
-            const snapEntry = existingSnapshots.get(item.matchedProduct.id)!;
-            const current = workingState.get(item.matchedProduct.id)!;
-            const prevStock = Number(current.stock_actual) || 0;
-            const prevCost = Number(current.costo_compra) || 0;
-            const newStock = prevStock + item.qty;
-
-            // Weighted average cost if new cost > 0
-            const weightedCost =
-              item.costoPen > 0
-                ? Math.round(
-                    ((prevStock * prevCost + item.qty * item.costoPen) / Math.max(1, newStock)) *
-                      100
-                  ) / 100
-                : prevCost;
-
-            const mergedSerials = Array.from(
-              new Set([...(current.seriales || []), ...item.serials])
-            );
-
-            const updatedPayload: Omit<ProductoDoc, 'id'> = {
-              cod_prod: current.cod_prod,
-              producto: item.cleanName,
-              categoria: item.line.categoria || current.categoria || 'Otros',
-              marca: item.line.marca.trim() || current.marca || '',
-              modelo: item.line.modelo.trim() || current.modelo || '',
-              stock_actual: newStock,
-              costo_compra: weightedCost,
-              costo_usd_base: item.usdBase > 0 ? item.usdBase : current.costo_usd_base || 0,
-              margen_ref: item.margin,
-              precio_venta: item.finalPrecio,
-              estado: 'activo',
-              proveedor: cleanProveedor,
-              tipo_comprobante: tipoComprobante,
-              serie_comprobante: cleanSerie,
-              fecha_compra: fechaCompra,
-              seriales: mergedSerials,
-              especificaciones: current.especificaciones || '',
-            };
-
-            tx.update(snapEntry.ref, updatedPayload);
-            workingState.set(item.matchedProduct.id, { id: item.matchedProduct.id, ...updatedPayload });
-            productIdFinal = item.matchedProduct.id;
-          } else {
-            const newProdRef = doc(collection(db, 'productos'));
-            const newPayload: Omit<ProductoDoc, 'id'> = {
-              cod_prod: item.cleanCode,
-              producto: item.cleanName,
-              categoria: item.line.categoria || 'Otros',
-              marca: item.line.marca.trim(),
-              modelo: item.line.modelo.trim(),
-              stock_actual: item.qty,
-              costo_compra: item.costoPen,
-              costo_usd_base: item.usdBase,
-              margen_ref: item.margin,
-              precio_venta: item.finalPrecio,
-              estado: 'activo',
-              proveedor: cleanProveedor,
-              tipo_comprobante: tipoComprobante,
-              serie_comprobante: cleanSerie,
-              fecha_compra: fechaCompra,
-              seriales: item.serials,
-            };
-            tx.set(newProdRef, newPayload);
-            productIdFinal = newProdRef.id;
-          }
-
-          totalVoucherPen += item.costoPen * item.qty;
-          compraItems.push({
-            cod_prod: item.cleanCode,
-            producto: item.cleanName,
-            cantidad: item.qty,
-            costo_unitario: item.costoPen,
-            producto_id: productIdFinal,
-            seriales_ingresados: item.serials,
-          });
-        }
-
-        // Record supplier voucher in `compras` collection for full Kardex & Dashboard traceability
-        const roundedTotal = Math.round(totalVoucherPen * 100) / 100;
-        const baseImponible = entrySummary.baseImponible;
-        const igvMonto = entrySummary.igvMonto;
-
-        const compraRef = doc(collection(db, 'compras'));
-        tx.set(compraRef, {
-          fecha: serverTimestamp(),
-          proveedor: cleanProveedor,
-          proveedor_ruc: cleanRuc,
-          tipo_comprobante: tipoComprobante,
-          serie_comprobante: cleanSerie,
-          fecha_comprobante: fechaCompra,
-          incluye_igv: igvMonto > 0,
-          base_imponible: baseImponible,
-          igv_monto: igvMonto,
-          usuario_id: currentUser.uid,
-          tipo_cambio: tipoCambio,
-          items: compraItems,
-          total: roundedTotal,
-          estado: 'completada',
-        });
+      await registerPurchaseInSupabase({
+        proveedor: cleanProveedor,
+        proveedor_ruc: cleanRuc,
+        tipo_comprobante: tipoComprobante,
+        serie_comprobante: cleanSerie,
+        fecha_compra: fechaCompra,
+        base_imponible: entrySummary.baseImponible,
+        igv_monto: entrySummary.igvMonto,
+        tipo_cambio: tipoCambio,
+        usuario_id: currentUser.uid,
+        usuario_nombre: currentUser.nombre,
+        lines: preparedLines.map((item) => ({
+          matchedProduct: item.matchedProduct,
+          cleanCode: item.cleanCode,
+          cleanName: item.cleanName,
+          categoria: item.line.categoria || 'Otros',
+          marca: item.line.marca.trim(),
+          modelo: item.line.modelo.trim(),
+          qty: item.qty,
+          costoPen: item.costoPen,
+          usdBase: item.usdBase,
+          margin: item.margin,
+          finalPrecio: item.finalPrecio,
+          serials: item.serials,
+        })),
       });
 
       onNotify({
@@ -837,162 +1349,37 @@ export const KardexView: React.FC<KardexViewProps> = ({
       onNotify({
         type: 'error',
         title: 'Error al registrar ingreso',
-        message: err instanceof Error ? err.message : 'Verifica permisos de Firestore.',
+        message: err instanceof Error ? err.message : 'Verifica la conexión con Supabase.',
       });
     } finally {
       setSaving(false);
     }
   };
 
-  // Void a supplier purchase voucher (Admin only) with atomic stock/serial reversal
-  const handleVoidCompra = async (compra: CompraDoc) => {
+  // Void a supplier purchase voucher (Admin only) with atomic stock/serial reversal & full traceability
+  const handleVoidCompra = async (compra: CompraDoc, reason: string) => {
     if (currentUser.rol !== 'admin' || compra.estado === 'anulada') return;
+    const cleanReason = reason.trim() || 'Anulación administrativa de ingreso';
     setVoidingCompraId(compra.id);
     try {
-      await runTransaction(db, async (tx) => {
-        const compraRef = doc(db, 'compras', compra.id);
-        const compraSnap = await tx.get(compraRef);
-        if (!compraSnap.exists()) throw new Error('Registro de ingreso no encontrado.');
-        if ((compraSnap.data() as CompraDoc).estado === 'anulada') {
-          throw new Error('Este ingreso ya fue anulado.');
-        }
-
-        const prodSnaps = new Map<string, { ref: ReturnType<typeof doc>; data: ProductoDoc }>();
-        for (const it of compra.items || []) {
-          const match =
-            (it.producto_id && productos.find((p) => p.id === it.producto_id)) ||
-            productos.find((p) => p.cod_prod === it.cod_prod);
-          if (match && !prodSnaps.has(match.id)) {
-            const pRef = doc(db, 'productos', match.id);
-            const pSnap = await tx.get(pRef);
-            if (pSnap.exists()) {
-              prodSnaps.set(match.id, {
-                ref: pRef,
-                data: { id: pSnap.id, ...(pSnap.data() as Omit<ProductoDoc, 'id'>) },
-              });
-            }
-          }
-        }
-
-        for (const it of compra.items || []) {
-          const match =
-            (it.producto_id && productos.find((p) => p.id === it.producto_id)) ||
-            productos.find((p) => p.cod_prod === it.cod_prod);
-          if (!match) continue;
-          const entry = prodSnaps.get(match.id);
-          if (!entry) continue;
-          const nextStock = Math.max(0, (Number(entry.data.stock_actual) || 0) - (Number(it.cantidad) || 0));
-          const removeSet = new Set(it.seriales_ingresados || []);
-          const nextSerials = (entry.data.seriales || []).filter((sn) => !removeSet.has(sn));
-          entry.data.stock_actual = nextStock;
-          entry.data.seriales = nextSerials;
-          tx.update(entry.ref, {
-            stock_actual: nextStock,
-            seriales: nextSerials,
-          });
-        }
-
-        tx.update(compraRef, { estado: 'anulada' });
+      await annulPurchaseInSupabase(compra, productos, cleanReason, {
+        uid: currentUser.uid,
+        nombre: currentUser.nombre,
       });
 
       onNotify({
         type: 'warning',
-        title: 'Ingreso anulado',
-        message: `Se revirtió el stock del comprobante ${compra.serie_comprobante || compra.proveedor}.`,
+        title: 'Ingreso anulado (con trazabilidad)',
+        message: `El registro ${compra.serie_comprobante || compra.proveedor} permanece en el historial y su stock fue revertido.`,
       });
     } catch (err) {
       onNotify({
         type: 'error',
         title: 'No se pudo anular el ingreso',
-        message: err instanceof Error ? err.message : 'Error en Firestore.',
+        message: err instanceof Error ? err.message : 'Error en Supabase.',
       });
     } finally {
       setVoidingCompraId(null);
-    }
-  };
-
-  // Void a sale (Admin only) with atomic stock/serial reversal & linked quotation reopening
-  const handleVoidSale = async (venta: VentaDoc) => {
-    if (currentUser.rol !== 'admin') {
-      onNotify({
-        type: 'error',
-        title: 'Permiso restringido',
-        message: 'Solo un administrador puede anular ventas y devolver stock.',
-      });
-      return;
-    }
-    if (venta.estado === 'anulada') return;
-
-    setVoidingVentaId(venta.id);
-    try {
-      await runTransaction(db, async (transaction) => {
-        const ventaRef = doc(db, 'venta', venta.id);
-        const ventaSnap = await transaction.get(ventaRef);
-        if (!ventaSnap.exists()) throw new Error('Venta no encontrada.');
-        if (ventaSnap.data().estado === 'anulada') {
-          throw new Error('Esta venta ya estaba anulada.');
-        }
-
-        const restockUpdates: Array<{
-          ref: ReturnType<typeof doc>;
-          nextStock: number;
-          nextSerials?: string[];
-        }> = [];
-        for (const item of venta.items || []) {
-          const prod = productByCode.get(item.cod_prod);
-          if (prod) {
-            const pRef = doc(db, 'productos', prod.id);
-            const pSnap = await transaction.get(pRef);
-            if (pSnap.exists()) {
-              const pData = pSnap.data();
-              const curr = Number(pData.stock_actual) || 0;
-              const existingSerials: string[] = Array.isArray(pData.seriales)
-                ? pData.seriales
-                : [];
-              const restoredSerials = item.seriales_vendidos?.length
-                ? Array.from(new Set([...existingSerials, ...item.seriales_vendidos]))
-                : undefined;
-              restockUpdates.push({
-                ref: pRef,
-                nextStock: curr + (Number(item.cantidad) || 0),
-                nextSerials: restoredSerials,
-              });
-            }
-          }
-        }
-
-        transaction.update(ventaRef, { estado: 'anulada' });
-        for (const u of restockUpdates) {
-          const patch: Record<string, unknown> = { stock_actual: u.nextStock };
-          if (u.nextSerials) patch.seriales = u.nextSerials;
-          transaction.update(u.ref, patch);
-        }
-
-        const linkedCotId = ventaSnap.data().cotizacion_origen_id;
-        if (linkedCotId) {
-          const linkedCotRef = doc(db, 'cotizaciones', String(linkedCotId));
-          const linkedCotSnap = await transaction.get(linkedCotRef);
-          if (linkedCotSnap.exists() && linkedCotSnap.data().estado === 'facturada') {
-            transaction.update(linkedCotRef, { estado: 'pendiente' });
-          }
-        }
-      });
-
-      onNotify({
-        type: 'warning',
-        title: 'Venta anulada correctamente',
-        message: venta.cotizacion_origen_id
-          ? 'Stock y series devueltos al inventario; la cotización vinculada volvió a Pendiente.'
-          : 'Stock y números de serie devueltos al inventario automáticamente.',
-      });
-    } catch (err) {
-      onNotify({
-        type: 'error',
-        title: 'Error al anular venta',
-        message: err instanceof Error ? err.message : 'No se pudo ejecutar la transacción.',
-      });
-    } finally {
-      setVoidingVentaId(null);
     }
   };
 
@@ -1007,6 +1394,37 @@ export const KardexView: React.FC<KardexViewProps> = ({
     () => parseSerialNumbers(editSerialesTexto),
     [editSerialesTexto]
   );
+
+  const editSerialValidation = useMemo(() => {
+    const rawTokens = extractRawSerialTokens(editSerialesTexto);
+    const conflicts: SerialConflictInfo[] = [];
+    const seen = new Set<string>();
+
+    for (const sn of rawTokens) {
+      if (seen.has(sn)) {
+        if (!conflicts.some((c) => c.serial === sn && c.reason === 'same_line')) {
+          conflicts.push({ serial: sn, reason: 'same_line' });
+        }
+        continue;
+      }
+      seen.add(sn);
+
+      const owner = activeSerialOwnerMap.get(sn);
+      if (owner && editingProduct && owner.id !== editingProduct.id) {
+        conflicts.push({
+          serial: sn,
+          reason: 'kardex',
+          ownerCode: owner.cod_prod,
+          ownerName: owner.producto,
+        });
+      }
+    }
+
+    return {
+      conflicts,
+      hasConflicts: conflicts.length > 0,
+    };
+  }, [editSerialesTexto, activeSerialOwnerMap, editingProduct]);
 
   const openEditModal = (prod: ProductoDoc) => {
     setEditingProduct(prod);
@@ -1039,6 +1457,7 @@ export const KardexView: React.FC<KardexViewProps> = ({
     setEditSerieComprobante(prod.serie_comprobante || '');
     setEditFechaCompra(prod.fecha_compra || new Date().toISOString().slice(0, 10));
     setEditSerialesTexto((prod.seriales || []).join('\n'));
+    setEditEsRegalo(Boolean(prod.es_regalo || prod.categoria === 'Regalos'));
     setEditModalOpen(true);
   };
 
@@ -1049,38 +1468,104 @@ export const KardexView: React.FC<KardexViewProps> = ({
     const cleanName = editNombreProd.trim();
     const stock = Number(editStockActual);
     const costoPen = Math.round(editCostCalc.costoTotalPen * 100) / 100;
-    const rawPrecio = parseFloat(editPrecioVenta) || editCostCalc.precioReferencialPen;
+    const isGiftProduct = editEsRegalo || editCategoria === 'Regalos';
+    const parsedEditPrice = parseFloat(editPrecioVenta);
+    const rawPrecio =
+      Number.isFinite(parsedEditPrice) ? parsedEditPrice : isGiftProduct ? 0 : editCostCalc.precioReferencialPen;
 
     if (!cleanCode || !cleanName) {
       onNotify({ type: 'error', title: 'Datos incompletos', message: 'Código/SKU y nombre son obligatorios.' });
       return;
     }
-    if (!Number.isFinite(stock) || stock < 0 || !Number.isFinite(rawPrecio) || rawPrecio <= 0) {
+    if (
+      !Number.isFinite(stock) ||
+      stock < 0 ||
+      !Number.isFinite(rawPrecio) ||
+      (isGiftProduct ? rawPrecio < 0 : rawPrecio <= 0)
+    ) {
       onNotify({ type: 'error', title: 'Valores inválidos', message: 'Verifica stock y precio de venta.' });
       return;
     }
 
+    if (editSerialValidation.hasConflicts) {
+      const first = editSerialValidation.conflicts[0];
+      onNotify({
+        type: 'error',
+        title: 'Serie duplicada detectada',
+        message:
+          first.reason === 'kardex'
+            ? `La serie "${first.serial}" ya está activa en ${first.ownerCode} · ${first.ownerName}.`
+            : `La serie "${first.serial}" está repetida en el listado. Cada S/N debe ser único.`,
+      });
+      return;
+    }
+
     const finalPrecio = applyRoundingRule(rawPrecio, roundingRule);
+    const prevPrice = Number(editingProduct.precio_venta) || 0;
+    const prevCost = Number(editingProduct.costo_compra) || 0;
+    const prevStock = Number(editingProduct.stock_actual) || 0;
+    const priceChanged = Math.abs(finalPrecio - prevPrice) >= 0.005;
+    const costChanged = Math.abs(costoPen - prevCost) >= 0.005;
+    const stockChanged = stock !== prevStock;
+
+    const changeParts: string[] = [];
+    if (priceChanged) changeParts.push(`PV ${formatPEN(prevPrice)} → ${formatPEN(finalPrecio)}`);
+    if (costChanged) changeParts.push(`Costo ${formatPEN(prevCost)} → ${formatPEN(costoPen)}`);
+    if (stockChanged) changeParts.push(`Stock ${prevStock} → ${stock} u.`);
+    if (cleanName !== editingProduct.producto) changeParts.push('Nombre actualizado');
+    if (isGiftProduct !== Boolean(editingProduct.es_regalo)) {
+      changeParts.push(isGiftProduct ? 'Marcado como Regalo' : 'Desmarcado como Regalo');
+    }
+    if (editParsedSerials.length !== (editingProduct.seriales?.length || 0)) {
+      changeParts.push(`Series S/N: ${editParsedSerials.length}`);
+    }
+
+    const editAudit: ProductAuditEntry = {
+      id: `aud-ed-${Date.now()}`,
+      fecha: new Date().toISOString(),
+      accion: priceChanged || costChanged ? 'edicion_precio' : 'edicion',
+      autor_id: currentUser.uid,
+      autor_nombre: currentUser.nombre,
+      ...(priceChanged ? { precio_anterior: prevPrice, precio_nuevo: finalPrecio } : {}),
+      ...(costChanged ? { costo_anterior: prevCost, costo_nuevo: costoPen } : {}),
+      ...(stockChanged ? { stock_anterior: prevStock, stock_en_momento: stock } : { stock_en_momento: stock }),
+      detalles:
+        changeParts.length > 0
+          ? changeParts.join(' · ')
+          : `Edición de ficha de producto (${cleanCode})`,
+    };
+    const nextHistory = [editAudit, ...(editingProduct.historial_estados || [])];
 
     setSaving(true);
     try {
-      await updateDoc(doc(db, 'productos', editingProduct.id), {
-        cod_prod: cleanCode,
-        producto: cleanName,
-        categoria: editCategoria,
-        marca: editMarca.trim(),
-        modelo: editModelo.trim(),
-        stock_actual: stock,
-        costo_compra: costoPen,
-        costo_usd_base: editCostCalc.usdSinIgv,
-        margen_ref: parseFloat(editMargenPct) || 0,
-        precio_venta: finalPrecio,
-        proveedor: editProveedor.trim(),
-        tipo_comprobante: editTipoComprobante,
-        serie_comprobante: editSerieComprobante.trim().toUpperCase(),
-        fecha_compra: editFechaCompra,
-        seriales: editParsedSerials,
-      });
+      await updateProductWithSerialsInSupabase(
+        editingProduct.id,
+        {
+          cod_prod: cleanCode,
+          codigo_barras: cleanCode,
+          producto: cleanName,
+          categoria: editCategoria,
+          marca: editMarca.trim(),
+          modelo: editModelo.trim(),
+          stock_actual: stock,
+          costo_compra: costoPen,
+          costo_usd_base: editCostCalc.usdSinIgv,
+          margen_ref: parseFloat(editMargenPct) || 0,
+          precio_venta: finalPrecio,
+          proveedor: editProveedor.trim(),
+          tipo_comprobante: editTipoComprobante,
+          serie_comprobante: editSerieComprobante.trim().toUpperCase(),
+          fecha_compra: editFechaCompra,
+          es_regalo: isGiftProduct,
+          historial_estados: nextHistory,
+        },
+        editParsedSerials,
+        {
+          prevStock,
+          nextStock: stock,
+          actor: { uid: currentUser.uid, nombre: currentUser.nombre },
+        }
+      );
       onNotify({
         type: 'success',
         title: 'Producto actualizado',
@@ -1091,7 +1576,7 @@ export const KardexView: React.FC<KardexViewProps> = ({
       onNotify({
         type: 'error',
         title: 'Error al actualizar producto',
-        message: err instanceof Error ? err.message : 'Verifica permisos de Firestore.',
+        message: err instanceof Error ? err.message : 'Verifica la conexión con Supabase.',
       });
     } finally {
       setSaving(false);
@@ -1099,78 +1584,366 @@ export const KardexView: React.FC<KardexViewProps> = ({
   };
 
   const handleToggleEstado = async (prod: ProductoDoc) => {
-    const nuevoEstado = prod.estado === 'anulado' ? 'activo' : 'anulado';
+    if (prod.estado !== 'anulado') {
+      // Never delete — open traceability modal to capture reason and preserve full history
+      setVoidReason('');
+      setVoidModalTarget({ type: 'producto', item: prod });
+      return;
+    }
+
+    // Strict guard: prevent reactivating a product whose serials are now active on another product
+    if (!isServiceProduct(prod) && (prod.seriales || []).length > 0) {
+      for (const rawSn of prod.seriales || []) {
+        const sn = rawSn.trim().toUpperCase();
+        const owner = activeSerialOwnerMap.get(sn);
+        if (owner && owner.id !== prod.id) {
+          onNotify({
+            type: 'error',
+            title: 'No se puede reactivar: serie duplicada',
+            message: `La serie "${sn}" de este producto ya se encuentra activa en ${owner.cod_prod} · ${owner.producto}. Edita las series antes de reactivar.`,
+          });
+          return;
+        }
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const auditEntry: ProductAuditEntry = {
+      id: `aud-${Date.now()}`,
+      fecha: nowIso,
+      accion: 'reactivado',
+      autor_id: currentUser.uid,
+      autor_nombre: currentUser.nombre,
+      motivo: 'Reactivación manual en catálogo activo',
+      stock_en_momento: Number(prod.stock_actual) || 0,
+      detalles: `Producto reactivado con ${prod.stock_actual} u. en inventario.`,
+    };
+    const nextHistory = [auditEntry, ...(prod.historial_estados || [])];
+
     try {
-      await updateDoc(doc(db, 'productos', prod.id), { estado: nuevoEstado });
+      if (!isServiceProduct(prod) && (prod.seriales || []).length > 0) {
+        await ensureUniqueActiveSerials(prod.seriales || [], prod.id);
+      }
+      const { error: updErr } = await supabase
+        .from('productos')
+        .update({
+          estado: 'activo',
+          historial_estados: nextHistory,
+          updated_at: nowIso,
+        })
+        .eq('id', prod.id);
+      if (updErr) throw updErr;
       onNotify({
-        type: nuevoEstado === 'anulado' ? 'warning' : 'success',
-        title: nuevoEstado === 'anulado' ? 'Producto anulado' : 'Producto reactivado',
-        message: `${prod.cod_prod} · ${prod.producto}`,
+        type: 'success',
+        title: 'Producto reactivado',
+        message: `${prod.cod_prod} · ${prod.producto} volvió al catálogo activo.`,
       });
     } catch (err) {
       onNotify({
         type: 'error',
-        title: 'Error al actualizar estado',
-        message: err instanceof Error ? err.message : 'Error en Firestore.',
+        title: 'Error al reactivar producto',
+        message: err instanceof Error ? err.message : 'Error en Supabase.',
       });
     }
   };
 
-  const kardexMovements = useMemo(() => {
-    if (!kardexProduct) return [];
-    const code = kardexProduct.cod_prod;
-    const rows: Array<{
-      id: string;
-      tipo: 'ENTRADA (PROVEEDOR)' | 'SALIDA (VENTA)';
-      entidad: string;
-      comprobante?: string;
-      cantidad: number;
-      unitario: number;
-      seriales?: string[];
-      estado: string;
-      fecha: VentaDoc['fecha'];
-      ms: number;
-    }> = [];
-
-    for (const c of compras) {
-      for (const item of c.items || []) {
-        if (item.cod_prod === code) {
-          rows.push({
-            id: `c-${c.id}-${item.cod_prod}`,
-            tipo: 'ENTRADA (PROVEEDOR)',
-            entidad: c.proveedor || 'Proveedor',
-            comprobante: [c.tipo_comprobante, c.serie_comprobante].filter(Boolean).join(' '),
-            cantidad: item.cantidad,
-            unitario: item.costo_unitario,
-            seriales: item.seriales_ingresados,
-            estado: c.estado,
-            fecha: c.fecha,
-            ms: toDateObj(c.fecha).getTime(),
-          });
-        }
-      }
+  const handleConfirmVoidModal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!voidModalTarget) return;
+    const cleanReason = voidReason.trim();
+    if (!cleanReason) {
+      onNotify({
+        type: 'warning',
+        title: 'Motivo requerido',
+        message: 'Indica el motivo de la anulación para conservar la trazabilidad.',
+      });
+      return;
     }
 
-    for (const v of ventas) {
-      for (const item of v.items || []) {
-        if (item.cod_prod === code) {
-          rows.push({
-            id: `v-${v.id}-${item.cod_prod}`,
-            tipo: 'SALIDA (VENTA)',
-            entidad: v.cliente_nombre || 'Cliente',
-            cantidad: item.cantidad,
-            unitario: item.precio_unitario,
-            seriales: item.seriales_vendidos,
-            estado: v.estado,
-            fecha: v.fecha,
-            ms: toDateObj(v.fecha).getTime(),
-          });
-        }
+    setVoidSubmitting(true);
+    try {
+      if (voidModalTarget.type === 'compra') {
+        await handleVoidCompra(voidModalTarget.item, cleanReason);
+      } else {
+        const prod = voidModalTarget.item;
+        const nowIso = new Date().toISOString();
+        const auditEntry: ProductAuditEntry = {
+          id: `aud-${Date.now()}`,
+          fecha: nowIso,
+          accion: 'anulado',
+          autor_id: currentUser.uid,
+          autor_nombre: currentUser.nombre,
+          motivo: cleanReason,
+          stock_en_momento: Number(prod.stock_actual) || 0,
+          detalles: `Anulado sin eliminar. Stock al anular: ${prod.stock_actual} u. · S/N: ${prod.seriales?.length || 0}`,
+        };
+        const nextHistory = [auditEntry, ...(prod.historial_estados || [])];
+
+        const { error: updErr } = await supabase
+          .from('productos')
+          .update({
+            estado: 'anulado',
+            anulado_por: currentUser.nombre,
+            anulado_fecha: nowIso,
+            motivo_anulacion: cleanReason,
+            historial_estados: nextHistory,
+            updated_at: nowIso,
+          })
+          .eq('id', prod.id);
+        if (updErr) throw updErr;
+        onNotify({
+          type: 'warning',
+          title: 'Producto anulado (conservado en historial)',
+          message: `${prod.cod_prod} · ${prod.producto} permanece consultable en la pestaña Anulados y en su Kardex.`,
+        });
       }
+      setVoidModalTarget(null);
+      setVoidReason('');
+    } catch (err) {
+      onNotify({
+        type: 'error',
+        title: 'Error al anular',
+        message: err instanceof Error ? err.message : 'Error en Supabase.',
+      });
+    } finally {
+      setVoidSubmitting(false);
+    }
+  };
+
+  // ---- Manual Kardex Movements (movimientos_kardex) helpers & handlers ----
+  const physicalProductsForMov = useMemo(
+    () => productos.filter((p) => p.estado !== 'anulado' && !isServiceProduct(p)),
+    [productos]
+  );
+
+  const kardexBalanceStats = useMemo(() => {
+    let totalEntradas = 0;
+    let totalSalidas = 0;
+    let ajustesNeto = 0;
+    let activosCount = 0;
+    for (const m of movimientosKardex) {
+      if (m.estado === 'anulado') continue;
+      activosCount += 1;
+      const qty = Number(m.cantidad) || 0;
+      if (m.tipo_movimiento === 'ENTRADA') totalEntradas += Math.abs(qty);
+      else if (m.tipo_movimiento === 'SALIDA') totalSalidas += Math.abs(qty);
+      else if (m.tipo_movimiento === 'AJUSTE') ajustesNeto += qty;
+    }
+    return {
+      totalEntradas,
+      totalSalidas,
+      ajustesNeto,
+      activosCount,
+      totalRows: movimientosKardex.length,
+    };
+  }, [movimientosKardex]);
+
+  const filteredMovimientos = useMemo(() => {
+    const q = movSearch.trim().toLowerCase();
+    return movimientosKardex.filter((m) => {
+      if (movTypeFilter !== 'ALL' && m.tipo_movimiento !== movTypeFilter) return false;
+      if (!q) return true;
+      return (
+        (m.producto_nombre || '').toLowerCase().includes(q) ||
+        (m.cod_prod || '').toLowerCase().includes(q) ||
+        (m.motivo || '').toLowerCase().includes(q) ||
+        (m.referencia || '').toLowerCase().includes(q) ||
+        (m.usuario_nombre || '').toLowerCase().includes(q)
+      );
+    });
+  }, [movimientosKardex, movSearch, movTypeFilter]);
+
+  const openNewMovementModal = (presetProduct?: ProductoDoc | null) => {
+    const targetProd = presetProduct || physicalProductsForMov[0] || null;
+    setEditingMovement(null);
+    setMovProductId(targetProd?.id || '');
+    setMovTipo('ENTRADA');
+    setMovCantidad('1');
+    setMovCostoUnitario(targetProd ? String(Number(targetProd.costo_compra) || 0) : '0');
+    setMovMotivo('');
+    setMovReferencia('');
+    setMovSerialesTexto('');
+    setMovModalOpen(true);
+  };
+
+  const openEditMovementModal = (mov: MovimientoKardexDoc) => {
+    setEditingMovement(mov);
+    setMovProductId(mov.producto_id);
+    setMovTipo(mov.tipo_movimiento);
+    setMovCantidad(String(mov.cantidad));
+    setMovCostoUnitario(String(Number(mov.costo_unitario) || 0));
+    setMovMotivo(mov.motivo || '');
+    setMovReferencia(mov.referencia || '');
+    setMovSerialesTexto((mov.seriales || []).join('\n'));
+    setMovModalOpen(true);
+  };
+
+  const handleSaveMovement = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsedQty = parseInt(movCantidad, 10);
+    const parsedCost = parseFloat(movCostoUnitario);
+
+    if (!editingMovement && !movProductId) {
+      onNotify({
+        type: 'warning',
+        title: 'Selecciona un producto',
+        message: 'Debes elegir un producto físico del inventario.',
+      });
+      return;
+    }
+    if (!Number.isFinite(parsedQty) || parsedQty === 0) {
+      onNotify({
+        type: 'error',
+        title: 'Cantidad inválida',
+        message:
+          movTipo === 'AJUSTE'
+            ? 'Para ajustes ingresa un número entero positivo (+N) o negativo (-N) distinto de 0.'
+            : 'Ingresa una cantidad mayor a 0.',
+      });
+      return;
+    }
+    if (movTipo !== 'AJUSTE' && parsedQty < 0) {
+      onNotify({
+        type: 'error',
+        title: 'Cantidad positiva requerida',
+        message: 'Para Entradas y Salidas ingresa una cantidad mayor a 0.',
+      });
+      return;
+    }
+    if (!movMotivo.trim()) {
+      onNotify({
+        type: 'warning',
+        title: 'Motivo requerido',
+        message: 'Describe brevemente el motivo del movimiento de Kardex.',
+      });
+      return;
     }
 
-    return rows.sort((a, b) => b.ms - a.ms);
-  }, [kardexProduct, compras, ventas]);
+    setSavingMovement(true);
+    try {
+      if (editingMovement) {
+        const res = await updateKardexMovementInSupabase(editingMovement.id, {
+          tipo_movimiento: movTipo,
+          cantidad: parsedQty,
+          costo_unitario: Number.isFinite(parsedCost) && parsedCost >= 0 ? parsedCost : 0,
+          motivo: movMotivo.trim(),
+          referencia: movReferencia.trim(),
+        });
+        onNotify({
+          type: 'success',
+          title: 'Movimiento actualizado',
+          message: `Stock recalculado atómicamente a ${res.saldo_resultante} u.`,
+        });
+      } else {
+        const parsedSerials = parseSerialNumbers(movSerialesTexto);
+        const res = await createKardexMovementInSupabase({
+          producto_id: movProductId,
+          tipo_movimiento: movTipo,
+          motivo: movMotivo.trim(),
+          cantidad: parsedQty,
+          costo_unitario: Number.isFinite(parsedCost) && parsedCost >= 0 ? parsedCost : undefined,
+          referencia: movReferencia.trim(),
+          seriales: parsedSerials,
+          usuario_id: currentUser.uid,
+          usuario_nombre: currentUser.nombre,
+        });
+        onNotify({
+          type: 'success',
+          title: `Movimiento ${movTipo} registrado`,
+          message: `Saldo resultante actualizado a ${res.saldo_resultante} u. en tiempo real.`,
+        });
+      }
+      setMovModalOpen(false);
+      setEditingMovement(null);
+    } catch (err) {
+      onNotify({
+        type: 'error',
+        title: 'Error en movimiento Kardex',
+        message: err instanceof Error ? err.message : 'No se pudo guardar el movimiento.',
+      });
+    } finally {
+      setSavingMovement(false);
+    }
+  };
+
+  const handleAnnulMovement = async (mov: MovimientoKardexDoc) => {
+    if (mov.estado === 'anulado') return;
+    setAnnullingMovementId(mov.id);
+    try {
+      const res = await annulKardexMovementInSupabase(mov.id, {
+        uid: currentUser.uid,
+        nombre: currentUser.nombre,
+      });
+      onNotify({
+        type: 'warning',
+        title: 'Movimiento Kardex anulado',
+        message: `El stock del producto fue revertido atómicamente a ${res.saldo_resultante} u.`,
+      });
+    } catch (err) {
+      onNotify({
+        type: 'error',
+        title: 'No se pudo anular el movimiento',
+        message: err instanceof Error ? err.message : 'Error al revertir stock en Supabase.',
+      });
+    } finally {
+      setAnnullingMovementId(null);
+    }
+  };
+
+  const handleDeleteMovement = async (mov: MovimientoKardexDoc) => {
+    if (currentUser.rol !== 'admin') return;
+    setDeletingMovementId(mov.id);
+    try {
+      const res = await deleteKardexMovementInSupabase(mov.id);
+      onNotify({
+        type: 'success',
+        title: 'Movimiento Kardex eliminado',
+        message: `Registro eliminado en Supabase. Stock recalculado atómicamente a ${res.saldo_resultante} u.`,
+      });
+    } catch (err) {
+      onNotify({
+        type: 'error',
+        title: 'No se pudo eliminar el movimiento',
+        message: err instanceof Error ? err.message : 'Error al eliminar movimiento en Supabase.',
+      });
+    } finally {
+      setDeletingMovementId(null);
+    }
+  };
+
+  const handleDeleteProduct = async (prod: ProductoDoc) => {
+    if (currentUser.rol !== 'admin' || prod.estado !== 'anulado') return;
+    setDeletingProductId(prod.id);
+    try {
+      await deleteProductInSupabase(prod.id);
+      onNotify({
+        type: 'success',
+        title: 'Producto eliminado de Supabase',
+        message: `${prod.cod_prod} · ${prod.producto} fue eliminado permanentemente.`,
+      });
+    } catch (err) {
+      onNotify({
+        type: 'error',
+        title: 'No se pudo eliminar el producto',
+        message: err instanceof Error ? err.message : 'Verifica si tiene ventas vinculadas.',
+      });
+    } finally {
+      setDeletingProductId(null);
+    }
+  };
+
+  const totalAuditEventsCount = useMemo(() => {
+    let count = 0;
+    for (const p of productos) {
+      count += p.historial_estados?.length || 0;
+    }
+    if (count === 0) {
+      // Estimate from legacy compras + ventas items if productos haven't accumulated historial_estados yet
+      for (const c of compras) count += c.items?.length || 0;
+      for (const v of ventas) count += v.items?.length || 0;
+    }
+    return count;
+  }, [productos, compras, ventas]);
 
   const roundingLabel =
     roundingRule === 'ceil'
@@ -1179,99 +1952,133 @@ export const KardexView: React.FC<KardexViewProps> = ({
       ? 'Múltiplo de 5'
       : 'Sin redondeo (2 dec.)';
 
+  const hasActiveStockFilters =
+    search.trim().length > 0 || categoryFilter !== 'ALL' || filter !== 'activo';
+
   return (
     <div className="view-enter space-y-5">
-      {/* Top KPI Strip (All Clean Light Cards) */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        <div className="bg-white rounded-[26px] p-5 border border-neutral-200/80 shadow-sm">
+      {/* Top 4-Column KPI Strip (Clean Single-Elevation Cards, Tabular Numerals, Zero Pill Clutter) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
+        <div className="bg-white rounded-2xl p-5 border border-neutral-200/90 shadow-2xs flex flex-col justify-between">
           <div className="flex items-center justify-between gap-2">
-            <p className="text-xs font-semibold text-neutral-500">Valorizado de Stock Total</p>
-            <span className="text-[11px] font-mono-num font-semibold px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200/70">
+            <p className="text-xs font-semibold text-neutral-500">Valorizado de Inventario</p>
+            <span className="text-[11px] font-mono-num tabular-nums font-semibold text-neutral-500">
               TC S/ {tipoCambio.toFixed(3)}
             </span>
           </div>
-          <p className="font-display text-2xl font-extrabold text-[#1c1917] font-mono-num mt-1.5">
+          <p className="font-display text-2xl font-extrabold text-[#1c1917] font-mono-num tabular-nums mt-2 tracking-tight">
             {formatPEN(stats.valuation)}
           </p>
-          <p className="text-xs text-emerald-700 font-semibold font-mono-num mt-1">
-            ≈ {formatUSD(stats.valuation, tipoCambio)} USD en inventario valorizado
+          <p className="text-xs text-emerald-700 font-semibold font-mono-num tabular-nums mt-1.5">
+            ≈ {formatUSD(stats.valuation, tipoCambio)} USD en stock activo
           </p>
         </div>
 
-        <div className="bg-white rounded-[26px] p-5 border border-neutral-200/80 shadow-sm">
-          <p className="text-xs font-semibold text-neutral-500">Productos Activos en Catálogo</p>
-          <p className="font-display text-2xl font-extrabold text-[#1c1917] font-mono-num mt-1.5">
+        <div className="bg-white rounded-2xl p-5 border border-neutral-200/90 shadow-2xs flex flex-col justify-between">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-semibold text-neutral-500">Catálogo Activo</p>
+            <Package className="w-4 h-4 text-neutral-400 shrink-0" />
+          </div>
+          <p className="font-display text-2xl font-extrabold text-[#1c1917] font-mono-num tabular-nums mt-2 tracking-tight">
             {stats.activeCount}
           </p>
-          <p className="text-xs text-neutral-500 mt-1">
-            {stats.totalUnits.toLocaleString('es-PE')} unidades físicas totales disponibles
+          <p className="text-xs text-neutral-500 mt-1.5 font-mono-num tabular-nums">
+            {stats.totalUnits.toLocaleString('es-PE')} unidades físicas en almacén
           </p>
         </div>
 
         <div
-          className={`rounded-[26px] p-5 border shadow-sm transition-colors ${
-            stats.lowStock > 0
-              ? 'bg-amber-50/70 border-amber-200'
-              : 'bg-emerald-50/60 border-emerald-200'
+          className={`rounded-2xl p-5 border shadow-2xs flex flex-col justify-between transition-colors ${
+            alertsEnabled && stats.lowStock > 0
+              ? 'bg-amber-50/75 border-amber-200'
+              : 'bg-white border-neutral-200/90'
           }`}
         >
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <p
-              className={`text-xs font-bold ${
-                stats.lowStock > 0 ? 'text-amber-800' : 'text-emerald-800'
+              className={`text-xs font-semibold ${
+                alertsEnabled && stats.lowStock > 0 ? 'text-amber-900' : 'text-neutral-500'
               }`}
             >
-              Alerta de Stock Crítico
+              Stock Bajo (≤ {lowStockThreshold})
             </p>
             <AlertTriangle
-              className={`w-4 h-4 ${
-                stats.lowStock > 0 ? 'text-amber-600' : 'text-emerald-600'
+              className={`w-4 h-4 shrink-0 ${
+                alertsEnabled && stats.lowStock > 0 ? 'text-amber-600' : 'text-neutral-400'
               }`}
             />
           </div>
-          <p
-            className={`font-display text-2xl font-extrabold font-mono-num mt-1.5 ${
-              stats.lowStock > 0 ? 'text-amber-900' : 'text-emerald-800'
-            }`}
-          >
-            {stats.lowStock}{' '}
-            <span className="text-xs font-medium">
-              ({stats.critical2} con stock ≤ 2)
+          <div className="flex items-baseline gap-2 mt-2">
+            <p
+              className={`font-display text-2xl font-extrabold font-mono-num tabular-nums tracking-tight ${
+                alertsEnabled && stats.lowStock > 0 ? 'text-amber-950' : 'text-[#1c1917]'
+              }`}
+            >
+              {stats.lowStock}
+            </p>
+            <span className="text-xs text-neutral-500 font-medium">
+              {alertsEnabled ? `${stats.critical2} críticos (≤ 2)` : 'Alertas silenciadas'}
             </span>
-          </p>
+          </div>
           <button
             type="button"
             onClick={() => {
               setSubTab('stock');
               setFilter('low');
             }}
-            className={`text-xs font-semibold underline mt-1 cursor-pointer ${
-              stats.lowStock > 0 ? 'text-amber-800' : 'text-emerald-700'
+            className={`text-left text-xs font-semibold mt-1.5 hover:underline cursor-pointer ${
+              alertsEnabled && stats.lowStock > 0 ? 'text-amber-900' : 'text-neutral-600'
             }`}
           >
-            Filtrar productos críticos →
+            Filtrar productos con stock bajo →
+          </button>
+        </div>
+
+        <div className="bg-white rounded-2xl p-5 border border-neutral-200/90 shadow-2xs flex flex-col justify-between">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-semibold text-neutral-500">Movimientos Kardex</p>
+            <History className="w-4 h-4 text-neutral-400 shrink-0" />
+          </div>
+          <div className="flex items-baseline gap-2 mt-2">
+            <p className="font-display text-2xl font-extrabold text-[#1c1917] font-mono-num tabular-nums tracking-tight">
+              {totalAuditEventsCount}
+            </p>
+            <span className="text-xs text-neutral-500 font-medium font-mono-num tabular-nums">
+              {compras.length} {compras.length === 1 ? 'ingreso' : 'ingresos'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSubTab('bitacora')}
+            className="text-left text-xs font-semibold text-neutral-600 hover:text-[#1c1917] hover:underline mt-1.5 cursor-pointer"
+          >
+            Abrir bitácora cronológica →
           </button>
         </div>
       </div>
 
-      {/* Main Unified Kardex, Proveedores, Ventas & Cotizaciones Card */}
-      <div className="bg-white rounded-[28px] p-5 md:p-6 border border-neutral-200/80 shadow-sm">
-        {/* Top Sub-Tab Buttons (Clean Light Surface) & Primary Action */}
-        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 pb-4 mb-5 border-b border-neutral-100">
-          <div className="flex flex-wrap items-center gap-2">
+      {/* Main Unified Kardex Workspace */}
+      <div className="bg-white rounded-3xl border border-neutral-200/90 shadow-2xs overflow-hidden">
+        {/* Workspace Header: Navigation Tabs & Primary Actions */}
+        <div className="px-5 md:px-6 pt-5 pb-4 border-b border-neutral-200/80 flex flex-col xl:flex-row xl:items-center justify-between gap-4 bg-[#fcfcfb]">
+          <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-[#f3f2ef] border border-neutral-200/80">
             <button
               type="button"
               onClick={() => setSubTab('stock')}
               title="Ver todos los productos activos, stock actual, precios y series"
-              className={`h-10 px-4 rounded-2xl text-xs font-bold border transition-all cursor-pointer inline-flex items-center gap-2 ${
+              className={`h-10 px-4 rounded-lg text-xs sm:text-[13px] font-bold transition-colors cursor-pointer inline-flex items-center gap-2 whitespace-nowrap shrink-0 ${
                 subTab === 'stock'
-                  ? 'bg-emerald-50 border-emerald-300 text-emerald-900 shadow-2xs'
-                  : 'bg-[#f7f6f4] border-neutral-200/80 text-neutral-700 hover:bg-white hover:border-neutral-300'
+                  ? 'bg-[#2c2825] text-white shadow-2xs'
+                  : 'text-neutral-600 hover:bg-white hover:text-[#1c1917]'
               }`}
             >
-              <Package className="w-4 h-4 text-emerald-700" />
-              <span>Catálogo & Stock</span>
-              <span className="px-2 py-0.5 rounded-full bg-white border border-neutral-200/80 font-mono-num text-[11px] font-extrabold text-[#1c1917]">
+              <Package className="w-4 h-4 shrink-0" />
+              <span>Catálogo y Stock</span>
+              <span
+                className={`font-mono-num tabular-nums text-[11px] font-bold ${
+                  subTab === 'stock' ? 'text-neutral-300' : 'text-neutral-400'
+                }`}
+              >
                 {stats.activeCount}
               </span>
             </button>
@@ -1280,152 +2087,258 @@ export const KardexView: React.FC<KardexViewProps> = ({
               type="button"
               onClick={() => setSubTab('ingresos')}
               title="Ver comprobantes y compras ingresadas de proveedores"
-              className={`h-10 px-4 rounded-2xl text-xs font-bold border transition-all cursor-pointer inline-flex items-center gap-2 ${
+              className={`h-10 px-4 rounded-lg text-xs sm:text-[13px] font-bold transition-colors cursor-pointer inline-flex items-center gap-2 whitespace-nowrap shrink-0 ${
                 subTab === 'ingresos'
-                  ? 'bg-emerald-50 border-emerald-300 text-emerald-900 shadow-2xs'
-                  : 'bg-[#f7f6f4] border-neutral-200/80 text-neutral-700 hover:bg-white hover:border-neutral-300'
+                  ? 'bg-[#2c2825] text-white shadow-2xs'
+                  : 'text-neutral-600 hover:bg-white hover:text-[#1c1917]'
               }`}
             >
-              <Building2 className="w-4 h-4 text-amber-700" />
+              <Building2 className="w-4 h-4 shrink-0" />
               <span>Ingresos de Proveedores</span>
-              <span className="px-2 py-0.5 rounded-full bg-white border border-neutral-200/80 font-mono-num text-[11px] font-extrabold text-[#1c1917]">
+              <span
+                className={`font-mono-num tabular-nums text-[11px] font-bold ${
+                  subTab === 'ingresos' ? 'text-neutral-300' : 'text-neutral-400'
+                }`}
+              >
                 {compras.length}
               </span>
             </button>
 
             <button
               type="button"
-              onClick={() => setSubTab('ventas')}
-              title="Consultar historial de ventas realizadas, PDFs, tickets y anulaciones"
-              className={`h-10 px-4 rounded-2xl text-xs font-bold border transition-all cursor-pointer inline-flex items-center gap-2 ${
-                subTab === 'ventas'
-                  ? 'bg-emerald-50 border-emerald-300 text-emerald-900 shadow-2xs'
-                  : 'bg-[#f7f6f4] border-neutral-200/80 text-neutral-700 hover:bg-white hover:border-neutral-300'
+              onClick={() => setSubTab('movimientos')}
+              title="Crear, editar o anular movimientos manuales (Entrada, Salida, Ajuste) en tiempo real"
+              className={`h-10 px-4 rounded-lg text-xs sm:text-[13px] font-bold transition-colors cursor-pointer inline-flex items-center gap-2 whitespace-nowrap shrink-0 ${
+                subTab === 'movimientos'
+                  ? 'bg-[#2c2825] text-white shadow-2xs'
+                  : 'text-neutral-600 hover:bg-white hover:text-[#1c1917]'
               }`}
             >
-              <Receipt className="w-4 h-4 text-emerald-700" />
-              <span>Historial de Ventas</span>
-              <span className="px-2 py-0.5 rounded-full bg-white border border-neutral-200/80 font-mono-num text-[11px] font-extrabold text-[#1c1917]">
-                {ventas.length}
+              <SlidersHorizontal className="w-4 h-4 shrink-0" />
+              <span>Movimientos Kardex</span>
+              <span
+                className={`font-mono-num tabular-nums text-[11px] font-bold ${
+                  subTab === 'movimientos' ? 'text-neutral-300' : 'text-neutral-400'
+                }`}
+              >
+                {movimientosKardex.length}
               </span>
             </button>
 
             <button
               type="button"
-              onClick={() => setSubTab('cotizaciones')}
-              title="Consultar historial de cotizaciones emitidas y jalar a Nueva Venta"
-              className={`h-10 px-4 rounded-2xl text-xs font-bold border transition-all cursor-pointer inline-flex items-center gap-2 ${
-                subTab === 'cotizaciones'
-                  ? 'bg-emerald-50 border-emerald-300 text-emerald-900 shadow-2xs'
-                  : 'bg-[#f7f6f4] border-neutral-200/80 text-neutral-700 hover:bg-white hover:border-neutral-300'
+              onClick={() => setSubTab('bitacora')}
+              title="Bitácora cronológica inmutable de entradas, salidas, precios y anulaciones"
+              className={`h-10 px-4 rounded-lg text-xs sm:text-[13px] font-bold transition-colors cursor-pointer inline-flex items-center gap-2 whitespace-nowrap shrink-0 ${
+                subTab === 'bitacora'
+                  ? 'bg-[#2c2825] text-white shadow-2xs'
+                  : 'text-neutral-600 hover:bg-white hover:text-[#1c1917]'
               }`}
             >
-              <ClipboardList className="w-4 h-4 text-neutral-700" />
-              <span>Historial de Cotizaciones</span>
-              <span className="px-2 py-0.5 rounded-full bg-white border border-neutral-200/80 font-mono-num text-[11px] font-extrabold text-[#1c1917]">
-                {cotizaciones.length}
+              <History className="w-4 h-4 shrink-0" />
+              <span>Bitácora de Eventos</span>
+              <span
+                className={`font-mono-num tabular-nums text-[11px] font-bold ${
+                  subTab === 'bitacora' ? 'text-neutral-300' : 'text-neutral-400'
+                }`}
+              >
+                {totalAuditEventsCount}
               </span>
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={() => openSupplierEntryModal(null)}
-            className="h-10 px-5 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap shrink-0 shadow-sm self-start xl:self-auto"
-          >
-            <PackagePlus className="w-4 h-4" />
-            Ingresar Productos / Compra
-          </button>
+          <div className="flex flex-wrap items-center gap-2 self-start xl:self-auto shrink-0">
+            {subTab === 'stock' && (
+              <>
+                <button
+                  type="button"
+                  disabled={filteredProducts.length === 0}
+                  onClick={() => handleExportProductsReport('xlsx')}
+                  title="Exportar Reporte de Productos y Stock a Excel (.xlsx)"
+                  className="h-10 px-3.5 rounded-xl bg-white hover:bg-neutral-100 border border-neutral-300 text-[#1c1917] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700" />
+                  <span>Stock Excel</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleExportAllKardexMovements('xlsx')}
+                  title="Descargar todos los movimientos del Kardex en Excel (.xlsx)"
+                  className="h-10 px-3.5 rounded-xl bg-white hover:bg-neutral-100 border border-neutral-300 text-[#1c1917] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5 text-[#1c1917]" />
+                  <span>Kardex Excel</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleExportAllKardexMovements('pdf')}
+                  title="Descargar reporte detallado en PDF de todos los movimientos del Kardex"
+                  className="h-10 px-3.5 rounded-xl bg-white hover:bg-neutral-100 border border-neutral-300 text-[#1c1917] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <FileText className="w-3.5 h-3.5 text-red-700" />
+                  <span>Kardex PDF</span>
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => openSupplierEntryModal(null)}
+              className="h-10 px-4 rounded-xl bg-[#2c2825] hover:bg-[#1c1917] text-white text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap shrink-0 shadow-2xs"
+            >
+              <PackagePlus className="w-4 h-4 shrink-0" />
+              <span>Ingresar Productos / Compra</span>
+            </button>
+          </div>
         </div>
 
+        <div className="p-5 md:p-6">
         {subTab === 'stock' && (
           <>
-            {/* Search & Filters */}
-            <div className="flex flex-wrap items-center gap-2 mb-5">
-              <div className="relative flex-1 min-w-[220px] max-w-sm">
-                <Search className="w-4 h-4 text-neutral-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Buscar SKU, nombre, marca, modelo, proveedor o S/N..."
-                  className="h-10 w-full pl-10 pr-4 rounded-full bg-[#f7f6f4] border border-neutral-200 text-xs text-[#1c1917] placeholder:text-neutral-400 focus:outline-none focus:border-emerald-500"
-                />
+            {/* Unified Search, Category & Status Filter Toolbar */}
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 mb-4">
+              <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
+                <div className="relative flex-1 min-w-[230px] max-w-md">
+                  <Search className="w-4 h-4 text-neutral-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    placeholder="Buscar por código, producto, marca, modelo o serie S/N..."
+                    className="h-10 w-full pl-10 pr-9 rounded-xl bg-[#f7f6f4] focus:bg-white border border-neutral-200 text-xs text-[#1c1917] placeholder:text-neutral-400 focus:outline-none focus:border-[#2c2825] transition-colors"
+                  />
+                  {search && (
+                    <button
+                      type="button"
+                      onClick={() => setSearch('')}
+                      title="Limpiar búsqueda"
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-md text-neutral-400 hover:text-[#1c1917] cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                <select
+                  value={categoryFilter}
+                  onChange={(e) => setCategoryFilter(e.target.value)}
+                  className="h-10 px-3 rounded-xl bg-[#f7f6f4] focus:bg-white border border-neutral-200 text-xs font-semibold text-[#1c1917] focus:outline-none focus:border-[#2c2825] cursor-pointer"
+                >
+                  <option value="ALL">Todas las categorías</option>
+                  {HARDWARE_CATEGORIES.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {cat}
+                    </option>
+                  ))}
+                </select>
+
+                <div className="flex flex-wrap items-center gap-1 p-1 bg-[#f3f2ef] border border-neutral-200/80 rounded-xl">
+                  {(
+                    [
+                      { id: 'activo', label: 'Activos' },
+                      { id: 'servicio', label: 'Servicios' },
+                      { id: 'low', label: `Stock bajo ≤ ${lowStockThreshold}` },
+                      {
+                        id: 'anulado',
+                        label:
+                          stats.voidedCount > 0 ? `Anulados (${stats.voidedCount})` : 'Anulados',
+                      },
+                      { id: 'all', label: 'Todos' },
+                    ] as const
+                  ).map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setFilter(t.id)}
+                      className={`h-8 px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                        filter === t.id
+                          ? 'bg-white text-[#1c1917] shadow-2xs'
+                          : 'text-neutral-600 hover:text-[#1c1917]'
+                      }`}
+                    >
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
               </div>
 
-              <select
-                value={categoryFilter}
-                onChange={(e) => setCategoryFilter(e.target.value)}
-                className="h-10 px-3.5 rounded-full bg-[#f7f6f4] border border-neutral-200 text-xs font-semibold text-[#1c1917] focus:outline-none focus:border-emerald-500 cursor-pointer"
-              >
-                <option value="ALL">Todas las categorías</option>
-                {HARDWARE_CATEGORIES.map((cat) => (
-                  <option key={cat} value={cat}>
-                    {cat}
-                  </option>
-                ))}
-              </select>
-
-              <div className="flex items-center gap-1 p-1 bg-neutral-100 rounded-full">
-                {(
-                  [
-                    { id: 'activo', label: 'Activos' },
-                    { id: 'low', label: 'Crítico ≤ 5' },
-                    { id: 'anulado', label: 'Anulados' },
-                    { id: 'all', label: 'Todos' },
-                  ] as const
-                ).map((t) => (
+              <div className="flex items-center justify-between lg:justify-end gap-3 text-xs text-neutral-500 shrink-0">
+                <span className="font-mono-num tabular-nums">
+                  Mostrando <strong className="text-[#1c1917]">{filteredProducts.length}</strong> de{' '}
+                  {productos.length}
+                </span>
+                {hasActiveStockFilters && (
                   <button
-                    key={t.id}
                     type="button"
-                    onClick={() => setFilter(t.id)}
-                    className={`px-3 py-1.5 rounded-full text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
-                      filter === t.id
-                        ? 'bg-white text-[#1c1917] shadow-xs'
-                        : 'text-neutral-500 hover:text-[#1c1917]'
-                    }`}
+                    onClick={() => {
+                      setSearch('');
+                      setCategoryFilter('ALL');
+                      setFilter('activo');
+                    }}
+                    className="text-xs font-semibold text-[#1c1917] hover:underline cursor-pointer whitespace-nowrap"
                   >
-                    {t.label}
+                    Limpiar filtros
                   </button>
-                ))}
+                )}
               </div>
             </div>
 
             {filteredProducts.length === 0 ? (
-              <div className="py-14 text-center">
-                <p className="text-sm font-semibold text-neutral-700">
-                  No se encontraron productos en esta vista
+              <div className="py-14 px-6 text-center rounded-2xl border border-dashed border-neutral-200 bg-[#faf9f7]">
+                <Package className="w-8 h-8 text-neutral-300 mx-auto mb-2.5" />
+                <p className="text-sm font-bold text-[#1c1917]">
+                  No se encontraron productos con estos filtros
                 </p>
-                <p className="text-xs text-neutral-500 mt-1 mb-4">
-                  Registra uno o varios productos comprados de un proveedor con trazabilidad completa y números de serie (S/N).
+                <p className="text-xs text-neutral-500 mt-1 mb-4 max-w-md mx-auto">
+                  Los ingresos de mercadería y nuevos productos se registran exclusivamente desde Kardex con trazabilidad y números de serie únicos (S/N).
                 </p>
-                <button
-                  type="button"
-                  onClick={() => openSupplierEntryModal(null)}
-                  className="px-4 py-2 rounded-full bg-[#1c1917] text-white text-xs font-semibold cursor-pointer"
-                >
-                  Ingresar primer producto
-                </button>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  {hasActiveStockFilters && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearch('');
+                        setCategoryFilter('ALL');
+                        setFilter('activo');
+                      }}
+                      className="h-9 px-4 rounded-xl bg-white hover:bg-neutral-100 border border-neutral-300 text-[#1c1917] text-xs font-semibold cursor-pointer"
+                    >
+                      Ver catálogo activo
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => openSupplierEntryModal(null)}
+                    className="h-9 px-4 rounded-xl bg-[#2c2825] hover:bg-[#1c1917] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <PackagePlus className="w-3.5 h-3.5" />
+                    <span>Ingresar Productos / Compra</span>
+                  </button>
+                </div>
               </div>
             ) : (
-              <div className="overflow-x-auto">
+              <div className="overflow-x-auto rounded-2xl border border-neutral-200/80">
                 <table className="w-full text-left border-collapse">
                   <thead>
-                    <tr className="border-b border-neutral-100 text-[11px] font-semibold text-neutral-400">
-                      <th className="pb-3 pr-3">SKU / Categoría</th>
-                      <th className="pb-3 pr-3">Producto / Marca / Modelo</th>
-                      <th className="pb-3 pr-3 text-right">Stock</th>
-                      <th className="pb-3 pr-3 text-center">Series S/N</th>
-                      <th className="pb-3 pr-3 text-right">Costo S/</th>
-                      <th className="pb-3 pr-3 text-right">Venta S/</th>
-                      <th className="pb-3 pr-3 text-right hidden md:table-cell">Ref. USD</th>
-                      <th className="pb-3 text-right">Acciones</th>
+                    <tr className="bg-[#faf9f7] border-b border-neutral-200/80 text-[11px] font-semibold uppercase tracking-wider text-neutral-500">
+                      <th className="py-3 pl-4 pr-3">SKU / Categoría</th>
+                      <th className="py-3 pr-3">Producto / Especificación</th>
+                      <th className="py-3 pr-3 text-right">Stock</th>
+                      <th className="py-3 pr-3 text-center">Series S/N</th>
+                      <th className="py-3 pr-3 text-right">Costo S/</th>
+                      <th className="py-3 pr-3 text-right">Venta S/</th>
+                      <th className="py-3 pr-3 text-right hidden lg:table-cell">Ref. USD</th>
+                      <th className="py-3 pr-4 text-right">Acciones</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-neutral-100 text-xs">
+                  <tbody className="divide-y divide-neutral-100 text-xs bg-white">
                     {filteredProducts.map((prod) => {
-                      const isCrit = prod.estado !== 'anulado' && Number(prod.stock_actual) <= 2;
-                      const isLow = prod.estado !== 'anulado' && Number(prod.stock_actual) <= 5;
+                      const isSrv = isServiceProduct(prod);
+                      const isCrit =
+                        !isSrv && prod.estado !== 'anulado' && Number(prod.stock_actual) <= 2;
+                      const isLow =
+                        !isSrv &&
+                        prod.estado !== 'anulado' &&
+                        Number(prod.stock_actual) <= lowStockThreshold;
                       const isAnulado = prod.estado === 'anulado';
                       const serialCount = prod.seriales?.length || 0;
                       const rel = productRelations.get(prod.cod_prod);
@@ -1438,137 +2351,161 @@ export const KardexView: React.FC<KardexViewProps> = ({
                       return (
                         <tr
                           key={prod.id}
-                          className={`hover:bg-neutral-50/90 transition-colors ${
+                          className={`hover:bg-[#faf9f7] transition-colors ${
                             isAnulado ? 'opacity-55' : ''
                           }`}
                         >
-                          <td className="py-3.5 pr-3 whitespace-nowrap">
-                            <p className="font-mono-num font-bold text-[#1c1917]">{prod.cod_prod}</p>
-                            <p className="text-[10px] text-neutral-400">{prod.categoria || 'Otros'}</p>
-                          </td>
-                          <td className="py-3.5 pr-3">
-                            <p className="font-semibold text-[#1c1917] max-w-[280px] truncate">
-                              {prod.producto}
+                          <td className="py-3.5 pl-4 pr-3 whitespace-nowrap align-middle">
+                            <p className="font-mono-num tabular-nums font-bold text-[#1c1917]">
+                              {prod.cod_prod}
                             </p>
-                            <p className="text-[11px] text-neutral-400 truncate max-w-[280px]">
-                              {prod.marca || 'Sin marca'}
-                              {prod.modelo ? ` · Mod. ${prod.modelo}` : ''}
+                            <p className="text-[11px] text-neutral-500 mt-0.5 flex items-center gap-1">
+                              <span>{isSrv ? 'Servicios Técnicos' : prod.categoria || 'Otros'}</span>
+                              {!isSrv && (prod.es_regalo || prod.categoria === 'Regalos') && (
+                                <span className="inline-flex items-center gap-0.5 font-semibold text-amber-700">
+                                  · <Gift className="w-3 h-3" /> Regalo
+                                </span>
+                              )}
+                            </p>
+                          </td>
+                          <td className="py-3.5 pr-3 align-middle">
+                            <button
+                              type="button"
+                              onClick={() => setKardexProduct(prod)}
+                              className="text-left font-semibold text-[#1c1917] hover:underline max-w-[300px] truncate block cursor-pointer"
+                              title={`Ver Kardex completo de ${prod.producto}`}
+                            >
+                              {prod.producto}
+                            </button>
+                            <p className="text-[11px] text-neutral-500 truncate max-w-[300px] mt-0.5">
+                              {isSrv ? 'Servicio Técnico' : prod.marca || 'Sin marca'}
+                              {prod.modelo ? ` · ${isSrv ? prod.modelo : prod.modelo}` : ''}
                               {prod.proveedor ? ` · ${prod.proveedor}` : ''}
                               {soldUnits > 0 ? ` · ${soldUnits} vend.` : ''}
                             </p>
+                            {isAnulado && (
+                              <p className="text-[11px] font-semibold text-red-700 mt-0.5 max-w-[320px] truncate">
+                                Anulado
+                                {prod.anulado_por ? ` por ${prod.anulado_por}` : ''}
+                                {prod.anulado_fecha
+                                  ? ` (${formatDateTime(new Date(prod.anulado_fecha))})`
+                                  : ''}
+                                {prod.motivo_anulacion ? ` · ${prod.motivo_anulacion}` : ''}
+                              </p>
+                            )}
                           </td>
-                          <td className="py-3.5 pr-3 text-right whitespace-nowrap">
-                            <div className="inline-flex flex-col items-end gap-0.5">
-                              <span
-                                className={`inline-flex items-center gap-1 font-mono-num font-bold px-2.5 py-0.5 rounded-full ${
-                                  isAnulado
-                                    ? 'bg-neutral-100 text-neutral-500'
-                                    : isCrit
-                                    ? 'bg-red-50 text-red-700 border border-red-200'
-                                    : isLow
-                                    ? 'bg-amber-50 text-amber-800 border border-amber-200'
-                                    : 'bg-emerald-50 text-emerald-700'
-                                }`}
-                              >
-                                {isLow && !isAnulado && <AlertTriangle className="w-3 h-3" />}
-                                {prod.stock_actual}
-                              </span>
+                          <td className="py-3.5 pr-3 text-right whitespace-nowrap align-middle">
+                            <div className="inline-flex flex-col items-end">
+                              {isSrv ? (
+                                <span className="inline-flex items-center gap-1 text-neutral-600 font-semibold text-[11px]">
+                                  <Wrench className="w-3.5 h-3.5 text-neutral-400" />
+                                  Servicio
+                                </span>
+                              ) : (
+                                <span
+                                  className={`inline-flex items-center gap-1 font-mono-num tabular-nums text-sm font-extrabold ${
+                                    isAnulado
+                                      ? 'text-neutral-400'
+                                      : isCrit
+                                      ? 'text-red-700'
+                                      : isLow
+                                      ? 'text-amber-700'
+                                      : 'text-emerald-700'
+                                  }`}
+                                >
+                                  {isLow && !isAnulado && <AlertTriangle className="w-3.5 h-3.5" />}
+                                  {prod.stock_actual}
+                                </span>
+                              )}
                               {quotedPending > 0 && !isAnulado && (
                                 <span
                                   title={`${quotedPending} u. en cotizaciones pendientes`}
-                                  className="text-[10px] font-mono-num font-semibold text-amber-700"
+                                  className="text-[10px] font-mono-num tabular-nums font-semibold text-amber-700 mt-0.5"
                                 >
                                   {quotedPending} cotiz.
                                 </span>
                               )}
                             </div>
                           </td>
-                          <td className="py-3.5 pr-3 text-center whitespace-nowrap">
-                            <button
-                              type="button"
-                              onClick={() => setKardexProduct(prod)}
-                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-mono-num text-[11px] font-semibold cursor-pointer ${
-                                serialCount > 0
-                                  ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
-                                  : 'bg-neutral-100 text-neutral-400 hover:text-neutral-700'
-                              }`}
-                            >
-                              <Hash className="w-3 h-3" />
-                              {serialCount}
-                            </button>
+                          <td className="py-3.5 pr-3 text-center whitespace-nowrap align-middle">
+                            {isSrv ? (
+                              <span className="text-[11px] text-neutral-400">—</span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setKardexProduct(prod)}
+                                title="Ver detalle de series registradas"
+                                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg font-mono-num tabular-nums text-xs font-semibold cursor-pointer transition-colors ${
+                                  serialCount > 0
+                                    ? 'text-emerald-700 hover:bg-emerald-50'
+                                    : 'text-neutral-400 hover:text-neutral-700 hover:bg-neutral-100'
+                                }`}
+                              >
+                                <Hash className="w-3 h-3" />
+                                <span>{serialCount}</span>
+                              </button>
+                            )}
                           </td>
-                          <td className="py-3.5 pr-3 text-right font-mono-num text-neutral-600 whitespace-nowrap">
+                          <td className="py-3.5 pr-3 text-right font-mono-num tabular-nums text-neutral-600 whitespace-nowrap align-middle">
                             {formatPEN(prod.costo_compra)}
                           </td>
-                          <td className="py-3.5 pr-3 text-right whitespace-nowrap">
-                            <p className="font-mono-num font-bold text-[#1c1917]">
+                          <td className="py-3.5 pr-3 text-right whitespace-nowrap align-middle">
+                            <p className="font-mono-num tabular-nums font-bold text-[#1c1917]">
                               {formatPEN(prod.precio_venta)}
                             </p>
                             {prod.costo_compra > 0 && (
-                              <p className="text-[10px] font-mono-num text-emerald-700">
+                              <p className="text-[10px] font-mono-num tabular-nums font-semibold text-emerald-700">
                                 +{realMargin.toFixed(0)}%
                               </p>
                             )}
                           </td>
-                          <td className="py-3.5 pr-3 text-right font-mono-num text-emerald-700 font-semibold whitespace-nowrap hidden md:table-cell">
+                          <td className="py-3.5 pr-3 text-right font-mono-num tabular-nums text-neutral-600 font-medium whitespace-nowrap hidden lg:table-cell align-middle">
                             {formatUSD(prod.precio_venta, tipoCambio)}
                           </td>
-                          <td className="py-3.5 text-right whitespace-nowrap">
-                            <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
-                              {!isAnulado && onSellInPos && (
-                                <button
-                                  type="button"
-                                  disabled={Number(prod.stock_actual) <= 0}
-                                  onClick={() => onSellInPos(prod)}
-                                  title="Enviar este producto directamente al carrito de Nueva Venta"
-                                  className="h-7 px-2.5 rounded-lg bg-emerald-50 hover:bg-emerald-600 text-emerald-800 hover:text-white border border-emerald-200/80 hover:border-emerald-600 text-[11px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
-                                >
-                                  <ShoppingCart className="w-3 h-3" />
-                                  <span>Vender</span>
-                                </button>
-                              )}
-                              {!isAnulado && onQuoteProduct && (
-                                <button
-                                  type="button"
-                                  onClick={() => onQuoteProduct(prod)}
-                                  title="Agregar este producto a una nueva Cotización"
-                                  className="h-7 px-2.5 rounded-lg bg-[#f7f6f4] hover:bg-neutral-200/80 text-neutral-700 hover:text-[#1c1917] border border-neutral-200 text-[11px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer"
-                                >
-                                  <FileText className="w-3 h-3" />
-                                  <span>Cotizar</span>
-                                </button>
-                              )}
-                              {!isAnulado && (
-                                <button
-                                  type="button"
-                                  onClick={() => openSupplierEntryModal(prod)}
-                                  title="Registrar nuevo ingreso de stock o compra de proveedor para este producto"
-                                  className={`h-7 px-2.5 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer ${
-                                    isLow
-                                      ? 'bg-amber-100 border-amber-300 text-amber-900 hover:bg-amber-200'
-                                      : 'bg-amber-50/70 border-amber-200/80 text-amber-800 hover:bg-amber-100'
-                                  }`}
-                                >
-                                  <PackagePlus className="w-3 h-3" />
-                                  <span>Ingresar</span>
-                                </button>
-                              )}
+                          <td className="py-3.5 pr-4 text-right whitespace-nowrap align-middle">
+                            <div className="inline-flex items-center justify-end gap-1.5">
                               <button
                                 type="button"
                                 onClick={() => setKardexProduct(prod)}
-                                title="Ver Kardex completo: entradas, salidas y números de serie S/N"
-                                className="h-7 px-2.5 rounded-lg bg-[#f7f6f4] hover:bg-neutral-200/80 text-neutral-700 hover:text-[#1c1917] border border-neutral-200 text-[11px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer"
+                                title="Abrir Kardex ampliado: stock, series S/N y Bitácora de Eventos"
+                                className="h-8 px-3 rounded-lg bg-[#2c2825] hover:bg-[#1c1917] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
                               >
-                                <History className="w-3 h-3" />
+                                <History className="w-3.5 h-3.5" />
                                 <span>Kardex</span>
                               </button>
+                              {!isAnulado && !isSrv && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => openBarcodeModal(prod)}
+                                    title="Imprimir código de barras o descargar PNG listo para imprimir"
+                                    className="h-8 px-2.5 rounded-lg bg-white hover:bg-neutral-100 text-[#1c1917] border border-neutral-300 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                                  >
+                                    <Barcode className="w-3.5 h-3.5" />
+                                    <span>Código</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => openSupplierEntryModal(prod)}
+                                    title="Registrar nuevo ingreso de stock o compra de proveedor para este producto"
+                                    className={`h-8 px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                                      isLow
+                                        ? 'bg-amber-100 border-amber-300 text-amber-950 hover:bg-amber-200'
+                                        : 'bg-amber-50/80 border-amber-200 text-amber-900 hover:bg-amber-100'
+                                    }`}
+                                  >
+                                    <PackagePlus className="w-3.5 h-3.5" />
+                                    <span>Ingresar</span>
+                                  </button>
+                                </>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => openEditModal(prod)}
                                 title="Editar datos, costos, precio de venta o series del producto"
-                                className="h-7 px-2.5 rounded-lg bg-[#f7f6f4] hover:bg-neutral-200/80 text-neutral-700 hover:text-[#1c1917] border border-neutral-200 text-[11px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer"
+                                className="h-8 px-2.5 rounded-lg bg-white hover:bg-neutral-100 text-neutral-700 hover:text-[#1c1917] border border-neutral-200 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
                               >
-                                <Edit3 className="w-3 h-3" />
+                                <Edit3 className="w-3.5 h-3.5" />
                                 <span>Editar</span>
                               </button>
                               {(currentUser.rol === 'admin' || !isAnulado) && (
@@ -1580,23 +2517,39 @@ export const KardexView: React.FC<KardexViewProps> = ({
                                       ? 'Reactivar este producto para volver a venderlo'
                                       : 'Anular / desactivar este producto del catálogo activo'
                                   }
-                                  className={`h-7 px-2.5 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer ${
+                                  className={`h-8 px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                                     isAnulado
                                       ? 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100'
-                                      : 'bg-red-50/70 border-red-200/80 text-red-700 hover:bg-red-100'
+                                      : 'bg-white border-red-200 text-red-700 hover:bg-red-50'
                                   }`}
                                 >
                                   {isAnulado ? (
                                     <>
-                                      <RotateCcw className="w-3 h-3" />
+                                      <RotateCcw className="w-3.5 h-3.5" />
                                       <span>Activar</span>
                                     </>
                                   ) : (
                                     <>
-                                      <Ban className="w-3 h-3" />
+                                      <Ban className="w-3.5 h-3.5" />
                                       <span>Anular</span>
                                     </>
                                   )}
+                                </button>
+                              )}
+                              {isAnulado && currentUser.rol === 'admin' && (
+                                <button
+                                  type="button"
+                                  disabled={deletingProductId === prod.id}
+                                  onClick={() => handleDeleteProduct(prod)}
+                                  title="Eliminar producto anulado permanentemente de Supabase (Solo Admin)"
+                                  className="h-8 px-2.5 rounded-lg bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 text-xs font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                                >
+                                  {deletingProductId === prod.id ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  )}
+                                  <span>Eliminar</span>
                                 </button>
                               )}
                             </div>
@@ -1614,19 +2567,49 @@ export const KardexView: React.FC<KardexViewProps> = ({
         {/* TAB 2: INGRESOS DE PROVEEDORES (MULTI-PRODUCT VOUCHER HISTORY) */}
         {subTab === 'ingresos' && (
           <div className="space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="relative flex-1 max-w-md">
-                <Search className="w-4 h-4 text-neutral-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={ingresosSearch}
-                  onChange={(e) => setIngresosSearch(e.target.value)}
-                  placeholder="Buscar proveedor, RUC, comprobante, producto o S/N..."
-                  className="h-10 w-full pl-10 pr-4 rounded-full bg-[#f7f6f4] border border-neutral-200 text-xs text-[#1c1917] placeholder:text-neutral-400 focus:outline-none focus:border-emerald-500"
-                />
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2 flex-1">
+                <div className="relative flex-1 min-w-[220px] max-w-md">
+                  <Search className="w-4 h-4 text-neutral-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={ingresosSearch}
+                    onChange={(e) => setIngresosSearch(e.target.value)}
+                    placeholder="Buscar proveedor, RUC, comprobante, producto, S/N o motivo..."
+                    className="h-10 w-full pl-10 pr-4 rounded-full bg-[#f7f6f4] border border-neutral-200 text-xs text-[#1c1917] placeholder:text-neutral-400 focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+                <div className="flex items-center gap-1 p-1 bg-neutral-100 rounded-full">
+                  {(
+                    [
+                      { id: 'all', label: `Todos (${compras.length})` },
+                      {
+                        id: 'completada',
+                        label: `Ingresados (${compras.length - voidedComprasCount})`,
+                      },
+                      {
+                        id: 'anulada',
+                        label: `Anulados (${voidedComprasCount})`,
+                      },
+                    ] as const
+                  ).map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setIngresosFilter(t.id)}
+                      className={`px-3 py-1.5 rounded-full text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                        ingresosFilter === t.id
+                          ? 'bg-white text-[#1c1917] shadow-xs'
+                          : 'text-neutral-500 hover:text-[#1c1917]'
+                      }`}
+                    >
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
               </div>
               <p className="text-xs text-neutral-500">
-                Cada comprobante puede agrupar múltiples productos del mismo proveedor.
+                Los ingresos anulados se conservan en el historial para trazabilidad completa.
               </p>
             </div>
 
@@ -1659,7 +2642,7 @@ export const KardexView: React.FC<KardexViewProps> = ({
                       key={c.id}
                       className={`rounded-2xl border p-4 transition-colors ${
                         isAnulada
-                          ? 'bg-neutral-50 border-neutral-200 opacity-60'
+                          ? 'bg-red-50/30 border-red-200/80'
                           : 'bg-[#faf9f7] border-neutral-200/80'
                       }`}
                     >
@@ -1678,11 +2661,11 @@ export const KardexView: React.FC<KardexViewProps> = ({
                             <span
                               className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full ${
                                 isAnulada
-                                  ? 'bg-red-50 text-red-700'
+                                  ? 'bg-red-100 text-red-800 border border-red-200'
                                   : 'bg-emerald-50 text-emerald-700'
                               }`}
                             >
-                              {isAnulada ? 'Anulado' : 'Ingresado'}
+                              {isAnulada ? 'Anulado (en historial)' : 'Ingresado'}
                             </span>
                           </div>
                           <p className="text-[11px] text-neutral-500 mt-1">
@@ -1691,11 +2674,28 @@ export const KardexView: React.FC<KardexViewProps> = ({
                             {c.fecha_comprobante ? ` · Emisión: ${c.fecha_comprobante}` : ''}
                             {' · '}Registrado: {formatDateTime(c.fecha)}
                           </p>
+                          {isAnulada && (
+                            <div className="mt-2 inline-flex flex-wrap items-center gap-1.5 rounded-xl bg-red-50 border border-red-200 px-3 py-1.5 text-[11px] text-red-800">
+                              <History className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                              <span>
+                                <strong>Trazabilidad de anulación:</strong> Anulado
+                                {c.anulado_por ? ` por ${c.anulado_por}` : ''}
+                                {c.anulado_fecha
+                                  ? ` el ${formatDateTime(new Date(c.anulado_fecha))}`
+                                  : ''}
+                                {c.motivo_anulacion ? ` · Motivo: ${c.motivo_anulacion}` : ''}
+                              </span>
+                            </div>
+                          )}
                         </div>
 
                         <div className="flex items-center gap-3">
                           <div className="text-right">
-                            <p className="font-mono-num text-sm font-extrabold text-[#1c1917]">
+                            <p
+                              className={`font-mono-num text-sm font-extrabold ${
+                                isAnulada ? 'line-through text-neutral-400' : 'text-[#1c1917]'
+                              }`}
+                            >
                               {formatPEN(c.total)}
                             </p>
                             <p className="text-[10px] font-mono-num text-neutral-500">
@@ -1707,9 +2707,12 @@ export const KardexView: React.FC<KardexViewProps> = ({
                             <button
                               type="button"
                               disabled={voidingCompraId === c.id}
-                              onClick={() => handleVoidCompra(c)}
-                              title="Anular ingreso y revertir stock"
-                              className="h-8 px-3 rounded-full bg-red-50 hover:bg-red-100 text-red-700 text-[11px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                              onClick={() => {
+                                setVoidReason('');
+                                setVoidModalTarget({ type: 'compra', item: c });
+                              }}
+                              title="Anular ingreso, revertir stock y conservar en historial"
+                              className="h-8 px-3 rounded-full bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
                             >
                               {voidingCompraId === c.id ? (
                                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1764,320 +2767,261 @@ export const KardexView: React.FC<KardexViewProps> = ({
           </div>
         )}
 
-        {/* TAB 3: HISTORIAL DE VENTAS (MOVED FROM POSVIEW) */}
-        {subTab === 'ventas' && (
-          <div className="space-y-4">
-            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-              <div>
-                <h3 className="font-display text-sm sm:text-base font-bold text-[#1c1917]">
-                  Historial de Ventas y Comprobantes
-                </h3>
-                <p className="text-xs text-neutral-500 mt-0.5 flex flex-wrap items-center gap-1.5">
-                  <span className="font-mono-num">{filteredSales.length} ventas registradas</span>
-                  <span className="text-neutral-300" aria-hidden="true">·</span>
-                  <span>
-                    Total cobrado:{' '}
-                    <strong className="font-mono-num text-[#1c1917]">
-                      {formatPEN(filteredSalesTotal)}
-                    </strong>{' '}
-                    <span className="font-mono-num text-emerald-700 font-semibold">
-                      ({formatUSD(filteredSalesTotal, tipoCambio)})
-                    </span>
+        {subTab === 'movimientos' && (
+          <div className="space-y-5">
+            {/* Tarjetas de balance en tiempo real (actualizadas vía Supabase Realtime) */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="rounded-2xl bg-[#faf9f7] border border-neutral-200/80 p-4">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-neutral-500">Total Entradas</span>
+                  <ArrowDownCircle className="w-4 h-4 text-emerald-600" />
+                </div>
+                <p className="font-mono-num tabular-nums text-2xl font-extrabold text-emerald-700 mt-1.5">
+                  +{kardexBalanceStats.totalEntradas}
+                  <span className="text-xs font-semibold text-neutral-500 ml-1">u.</span>
+                </p>
+              </div>
+              <div className="rounded-2xl bg-[#faf9f7] border border-neutral-200/80 p-4">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-neutral-500">Total Salidas</span>
+                  <ArrowUpCircle className="w-4 h-4 text-red-600" />
+                </div>
+                <p className="font-mono-num tabular-nums text-2xl font-extrabold text-red-700 mt-1.5">
+                  -{kardexBalanceStats.totalSalidas}
+                  <span className="text-xs font-semibold text-neutral-500 ml-1">u.</span>
+                </p>
+              </div>
+              <div className="rounded-2xl bg-[#faf9f7] border border-neutral-200/80 p-4">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-neutral-500">Ajustes Netos</span>
+                  <SlidersHorizontal className="w-4 h-4 text-amber-600" />
+                </div>
+                <p className="font-mono-num tabular-nums text-2xl font-extrabold text-[#1c1917] mt-1.5">
+                  {kardexBalanceStats.ajustesNeto >= 0 ? '+' : ''}
+                  {kardexBalanceStats.ajustesNeto}
+                  <span className="text-xs font-semibold text-neutral-500 ml-1">u.</span>
+                </p>
+              </div>
+              <div className="rounded-2xl bg-[#faf9f7] border border-neutral-200/80 p-4">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-neutral-500">Asientos Activos</span>
+                  <History className="w-4 h-4 text-neutral-500" />
+                </div>
+                <p className="font-mono-num tabular-nums text-2xl font-extrabold text-[#1c1917] mt-1.5">
+                  {kardexBalanceStats.activosCount}
+                  <span className="text-xs font-semibold text-neutral-500 ml-1">
+                    / {kardexBalanceStats.totalRows}
                   </span>
                 </p>
               </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="relative flex-1 sm:flex-initial">
-                  <Search className="w-4 h-4 text-neutral-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={salesSearch}
-                    onChange={(e) => setSalesSearch(e.target.value)}
-                    placeholder="Buscar cliente, DNI/RUC o N° operación..."
-                    className="h-10 w-full sm:w-64 pl-10 pr-4 rounded-full bg-[#f7f6f4] border border-neutral-200 text-xs text-[#1c1917] focus:outline-none focus:bg-white focus:border-emerald-500 transition-colors"
-                  />
-                </div>
-                <select
-                  aria-label="Filtrar por método de pago"
-                  value={salesPaymentFilter}
-                  onChange={(e) => setSalesPaymentFilter(e.target.value)}
-                  className="h-10 px-3.5 rounded-full bg-[#f7f6f4] border border-neutral-200 text-xs font-semibold text-[#1c1917] focus:outline-none focus:border-emerald-500 cursor-pointer"
-                >
-                  <option value="ALL">Todos los métodos de pago</option>
-                  {PAYMENT_METHODS.map((m) => (
-                    <option key={m} value={m}>
-                      {m}
-                    </option>
-                  ))}
-                </select>
-              </div>
             </div>
 
-            {filteredSales.length === 0 ? (
-              <div className="py-14 text-center text-xs text-neutral-500 bg-[#faf9f7] rounded-2xl border border-neutral-200/70">
-                No se encontraron ventas que coincidan con el filtro actual.
-              </div>
-            ) : (
-              <div className="overflow-x-auto rounded-2xl border border-neutral-200/80">
-                <table className="w-full text-left border-collapse text-xs">
-                  <thead>
-                    <tr className="bg-[#f9f8f6] border-b border-neutral-200/70 text-[11px] font-semibold text-neutral-500">
-                      <th className="py-3 pl-4 pr-3">Fecha</th>
-                      <th className="py-3 pr-3">Cliente</th>
-                      <th className="py-3 pr-3">Pago / Operación</th>
-                      <th className="py-3 pr-3 text-right">Total S/</th>
-                      <th className="py-3 pr-3 text-right hidden sm:table-cell">USD</th>
-                      <th className="py-3 pr-3">Estado</th>
-                      <th className="py-3 pl-3 pr-4 text-right">Acciones</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-neutral-100">
-                    {filteredSales.map((v) => {
-                      const isVoid = v.estado === 'anulada';
-                      return (
-                        <tr
-                          key={v.id}
-                          className={`hover:bg-[#f9f8f6]/80 transition-colors ${
-                            isVoid ? 'opacity-55' : ''
-                          }`}
-                        >
-                          <td className="py-3 pl-4 pr-3 font-mono-num text-[11px] text-neutral-500 whitespace-nowrap">
-                            {formatDateTime(v.fecha)}
-                          </td>
-                          <td className="py-3 pr-3">
-                            <p className="font-semibold text-[#1c1917] truncate max-w-[230px]">
-                              {v.cliente_nombre}
-                            </p>
-                            <p className="text-[11px] font-mono-num text-neutral-400">
-                              {v.cliente_dni} · {v.items?.length || 0} ítems
-                              {(v.cotizacion_origen_num ||
-                                (v.cotizacion_origen_id && quoteNumberById.get(v.cotizacion_origen_id))) && (
-                                <span className="text-emerald-700 font-semibold">
-                                  {' '}
-                                  · {v.cotizacion_origen_num || quoteNumberById.get(v.cotizacion_origen_id!)}
-                                </span>
-                              )}
-                            </p>
-                          </td>
-                          <td className="py-3 pr-3 whitespace-nowrap">
-                            <span className="font-semibold text-[#1c1917]">
-                              {v.metodo_pago || 'Efectivo'}
-                            </span>
-                            {v.codigo_transaccion && (
-                              <span className="block font-mono-num text-[11px] text-neutral-500">
-                                Op: {v.codigo_transaccion}
-                              </span>
-                            )}
-                          </td>
-                          <td
-                            className={`py-3 pr-3 text-right font-mono-num font-bold whitespace-nowrap ${
-                              isVoid ? 'line-through text-neutral-400' : 'text-[#1c1917]'
-                            }`}
-                          >
-                            {formatPEN(v.total)}
-                          </td>
-                          <td className="py-3 pr-3 text-right font-mono-num text-emerald-700 font-semibold whitespace-nowrap hidden sm:table-cell">
-                            {formatUSD(v.total, v.tipo_cambio || tipoCambio)}
-                          </td>
-                          <td className="py-3 pr-3 whitespace-nowrap">
-                            <span
-                              className={`inline-flex px-2.5 py-0.5 rounded-full text-[11px] font-semibold capitalize ${
-                                isVoid
-                                  ? 'bg-red-50 text-red-700'
-                                  : 'bg-emerald-50 text-emerald-700'
-                              }`}
-                            >
-                              {v.estado}
-                            </span>
-                          </td>
-                          <td className="py-3 pl-3 pr-4 text-right whitespace-nowrap">
-                            <div className="inline-flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => exportSaleToPdf(v, company, logos, tipoCambio)}
-                                title="Descargar Comprobante de Venta en PDF formal"
-                                className="h-7 px-2.5 rounded-lg bg-emerald-50 hover:bg-emerald-600 text-emerald-800 hover:text-white border border-emerald-200 hover:border-emerald-600 text-[11px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer"
-                              >
-                                <FileText className="w-3 h-3" />
-                                <span>PDF</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setReceiptSale(v)}
-                                title="Ver detalle e imprimir ticket de venta"
-                                className="h-7 px-2.5 rounded-lg bg-[#f7f6f4] hover:bg-neutral-200/80 text-neutral-700 hover:text-[#1c1917] border border-neutral-200 text-[11px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer"
-                              >
-                                <Receipt className="w-3 h-3" />
-                                <span>Ticket</span>
-                              </button>
-                              {!isVoid && currentUser.rol === 'admin' && (
-                                <button
-                                  type="button"
-                                  disabled={voidingVentaId === v.id}
-                                  onClick={() => handleVoidSale(v)}
-                                  title="Anular venta y devolver stock al inventario (Solo Admin)"
-                                  className="h-7 px-2.5 rounded-lg bg-red-50/70 hover:bg-red-100 border border-red-200/80 text-red-700 text-[11px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
-                                >
-                                  {voidingVentaId === v.id ? (
-                                    <Loader2 className="w-3 h-3 animate-spin" />
-                                  ) : (
-                                    <Ban className="w-3 h-3" />
-                                  )}
-                                  <span>Anular</span>
-                                </button>
-                              )}
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* TAB 4: HISTORIAL DE COTIZACIONES */}
-        {subTab === 'cotizaciones' && (
-          <div className="space-y-4">
-            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-              <div>
-                <h3 className="font-display text-sm sm:text-base font-bold text-[#1c1917]">
-                  Historial de Cotizaciones Emitidas
-                </h3>
-                <p className="text-xs text-neutral-500 mt-0.5">
-                  {filteredCotizaciones.length} cotizaciones · Puedes descargar el PDF o jalar una cotización pendiente directo a Nueva Venta.
-                </p>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="relative flex-1 sm:flex-initial">
-                  <Search className="w-4 h-4 text-neutral-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+            {/* Barra de filtros + botón Nuevo Movimiento */}
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2 flex-1">
+                <div className="relative flex-1 min-w-[220px] max-w-md">
+                  <Search className="w-4 h-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="text"
-                    value={quotesSearch}
-                    onChange={(e) => setQuotesSearch(e.target.value)}
-                    placeholder="Buscar N° cotización, cliente o DNI/RUC..."
-                    className="h-10 w-full sm:w-64 pl-10 pr-4 rounded-full bg-[#f7f6f4] border border-neutral-200 text-xs text-[#1c1917] focus:outline-none focus:bg-white focus:border-emerald-500 transition-colors"
+                    value={movSearch}
+                    onChange={(e) => setMovSearch(e.target.value)}
+                    placeholder="Buscar por producto, SKU, motivo o referencia..."
+                    className="w-full h-10 pl-9 pr-3 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white text-xs text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
                   />
                 </div>
-                <div className="flex items-center gap-1 p-1 bg-neutral-100 rounded-full">
-                  {(
-                    [
-                      { id: 'ALL', label: 'Todas' },
-                      { id: 'pendiente', label: 'Pendientes' },
-                      { id: 'facturada', label: 'Facturadas' },
-                      { id: 'anulada', label: 'Anuladas' },
-                    ] as const
-                  ).map((st) => (
+                <div className="inline-flex p-1 rounded-xl bg-[#f3f2ef] border border-neutral-200/80">
+                  {(['ALL', 'ENTRADA', 'SALIDA', 'AJUSTE'] as const).map((t) => (
                     <button
-                      key={st.id}
+                      key={t}
                       type="button"
-                      onClick={() => setQuotesStatusFilter(st.id)}
-                      className={`px-3 py-1.5 rounded-full text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
-                        quotesStatusFilter === st.id
-                          ? 'bg-white text-[#1c1917] shadow-xs'
+                      onClick={() => setMovTypeFilter(t)}
+                      className={`h-8 px-3 rounded-lg text-[11px] font-bold cursor-pointer transition-colors ${
+                        movTypeFilter === t
+                          ? 'bg-white text-[#1c1917] shadow-2xs'
                           : 'text-neutral-500 hover:text-[#1c1917]'
                       }`}
                     >
-                      {st.label}
+                      {t === 'ALL' ? 'Todos' : t}
                     </button>
                   ))}
                 </div>
               </div>
+              <button
+                type="button"
+                disabled={physicalProductsForMov.length === 0}
+                onClick={() => openNewMovementModal(null)}
+                className="h-10 px-4 rounded-xl bg-[#2c2825] hover:bg-[#1c1917] text-white text-xs font-bold inline-flex items-center gap-2 cursor-pointer disabled:opacity-45 shrink-0"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Nuevo Movimiento Manual</span>
+              </button>
             </div>
 
-            {filteredCotizaciones.length === 0 ? (
-              <div className="py-14 text-center text-xs text-neutral-500 bg-[#faf9f7] rounded-2xl border border-neutral-200/70">
-                No se encontraron cotizaciones con el filtro actual.
+            {/* Tabla de movimientos_kardex */}
+            {filteredMovimientos.length === 0 ? (
+              <div className="py-14 text-center rounded-2xl border border-dashed border-neutral-200 bg-[#faf9f7]">
+                <p className="text-sm font-semibold text-neutral-700">
+                  No hay movimientos registrados en Kardex
+                </p>
+                <p className="text-xs text-neutral-500 mt-1 mb-4">
+                  Las compras, ventas y ajustes manuales aparecerán aquí al instante vía Supabase Realtime.
+                </p>
+                {physicalProductsForMov.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => openNewMovementModal(null)}
+                    className="h-9 px-4 rounded-xl bg-[#2c2825] text-white text-xs font-semibold cursor-pointer"
+                  >
+                    Registrar primer movimiento
+                  </button>
+                )}
               </div>
             ) : (
               <div className="overflow-x-auto rounded-2xl border border-neutral-200/80">
-                <table className="w-full text-left border-collapse text-xs">
+                <table className="w-full text-left border-collapse">
                   <thead>
-                    <tr className="bg-[#f9f8f6] border-b border-neutral-200/70 text-[11px] font-semibold text-neutral-500">
-                      <th className="py-3 pl-4 pr-3">N° Proforma / Fecha</th>
-                      <th className="py-3 pr-3">Cliente</th>
-                      <th className="py-3 pr-3 text-center">Ítems</th>
-                      <th className="py-3 pr-3 text-right">Total S/</th>
-                      <th className="py-3 pr-3 text-right hidden sm:table-cell">USD</th>
-                      <th className="py-3 pr-3">Estado</th>
-                      <th className="py-3 pl-3 pr-4 text-right">Acciones</th>
+                    <tr className="bg-[#f7f6f4] border-b border-neutral-200/80 text-[11px] font-bold text-neutral-500 uppercase tracking-wider">
+                      <th className="py-3 px-4">Fecha</th>
+                      <th className="py-3 px-4">Producto</th>
+                      <th className="py-3 px-3">Tipo</th>
+                      <th className="py-3 px-4">Motivo / Referencia</th>
+                      <th className="py-3 px-3 text-right">Cantidad</th>
+                      <th className="py-3 px-3 text-right">Costo Unit.</th>
+                      <th className="py-3 px-3 text-right">Saldo</th>
+                      <th className="py-3 px-4 text-right">Acciones</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-neutral-100">
-                    {filteredCotizaciones.map((cot) => {
-                      const isPending = cot.estado === 'pendiente';
+                  <tbody className="divide-y divide-neutral-100 text-xs">
+                    {filteredMovimientos.map((m) => {
+                      const isAnulado = m.estado === 'anulado';
+                      const isEntrada = m.tipo_movimiento === 'ENTRADA';
+                      const isSalida = m.tipo_movimiento === 'SALIDA';
                       return (
                         <tr
-                          key={cot.id}
-                          className={`hover:bg-[#f9f8f6]/80 transition-colors ${
-                            cot.estado === 'anulada' ? 'opacity-55' : ''
-                          }`}
+                          key={m.id}
+                          className={isAnulado ? 'bg-red-50/35 text-neutral-400' : 'hover:bg-[#faf9f7]'}
                         >
-                          <td className="py-3 pl-4 pr-3 whitespace-nowrap">
-                            <p className="font-mono-num font-bold text-[#1c1917]">
-                              {cot.numero_cotizacion}
-                            </p>
-                            <p className="text-[11px] font-mono-num text-neutral-400">
-                              {formatDateTime(cot.fecha)}
-                            </p>
+                          <td className="py-3 px-4 font-mono-num whitespace-nowrap text-[11px] text-neutral-600">
+                            {formatDateTime(m.fecha)}
                           </td>
-                          <td className="py-3 pr-3">
-                            <p className="font-semibold text-[#1c1917] truncate max-w-[230px]">
-                              {cot.cliente_nombre}
+                          <td className="py-3 px-4 min-w-[200px]">
+                            <p className={`font-semibold ${isAnulado ? 'line-through' : 'text-[#1c1917]'}`}>
+                              {m.producto_nombre || 'Producto'}
                             </p>
-                            <p className="text-[11px] font-mono-num text-neutral-400">
-                              Doc: {cot.cliente_doc}
+                            <p className="text-[11px] font-mono-num text-neutral-500">
+                              {m.cod_prod || m.producto_id.slice(0, 8)}
+                              {m.usuario_nombre ? ` · ${m.usuario_nombre}` : ''}
                             </p>
                           </td>
-                          <td className="py-3 pr-3 text-center font-mono-num font-semibold text-neutral-600">
-                            {cot.items?.length || 0}
-                          </td>
-                          <td className="py-3 pr-3 text-right font-mono-num font-bold text-[#1c1917] whitespace-nowrap">
-                            {formatPEN(cot.total)}
-                          </td>
-                          <td className="py-3 pr-3 text-right font-mono-num font-semibold text-emerald-700 whitespace-nowrap hidden sm:table-cell">
-                            {formatUSD(cot.total, cot.tipo_cambio || tipoCambio)}
-                          </td>
-                          <td className="py-3 pr-3 whitespace-nowrap">
+                          <td className="py-3 px-3 whitespace-nowrap">
                             <span
-                              className={`inline-flex px-2.5 py-0.5 rounded-full text-[11px] font-semibold capitalize ${
-                                cot.estado === 'pendiente'
-                                  ? 'bg-amber-50 text-amber-800 border border-amber-200/80'
-                                  : cot.estado === 'facturada'
-                                  ? 'bg-emerald-50 text-emerald-700'
-                                  : 'bg-red-50 text-red-700'
+                              className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold border ${
+                                isAnulado
+                                  ? 'bg-neutral-100 text-neutral-500 border-neutral-200'
+                                  : isEntrada
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : isSalida
+                                  ? 'bg-red-50 text-red-700 border-red-200'
+                                  : 'bg-amber-50 text-amber-800 border-amber-200'
                               }`}
                             >
-                              {cot.estado}
+                              {isAnulado ? 'ANULADO' : m.tipo_movimiento}
                             </span>
                           </td>
-                          <td className="py-3 pl-3 pr-4 text-right whitespace-nowrap">
-                            <div className="inline-flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => exportQuotationToPdf(cot, company, logos, tipoCambio)}
-                                title="Descargar Cotización / Proforma en PDF"
-                                className="h-7 px-2.5 rounded-lg bg-[#f7f6f4] hover:bg-neutral-200/80 text-neutral-700 hover:text-[#1c1917] border border-neutral-200 text-[11px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer"
-                              >
-                                <FileText className="w-3 h-3" />
-                                <span>PDF</span>
-                              </button>
-                              {onImportToPos && isPending && (
+                          <td className="py-3 px-4 max-w-[260px]">
+                            <p className="text-neutral-700 truncate" title={m.motivo}>
+                              {m.motivo}
+                            </p>
+                            {m.referencia && (
+                              <p className="text-[11px] text-neutral-400 truncate" title={m.referencia}>
+                                Ref: {m.referencia}
+                              </p>
+                            )}
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono-num tabular-nums font-bold whitespace-nowrap">
+                            <span
+                              className={
+                                isAnulado
+                                  ? 'line-through text-neutral-400'
+                                  : isEntrada
+                                  ? 'text-emerald-700'
+                                  : isSalida
+                                  ? 'text-red-700'
+                                  : 'text-amber-700'
+                              }
+                            >
+                              {isEntrada ? '+' : isSalida ? '-' : m.cantidad >= 0 ? '+' : ''}
+                              {Math.abs(Number(m.cantidad) || 0)}
+                            </span>
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono-num tabular-nums whitespace-nowrap text-neutral-700">
+                            {formatPEN(Number(m.costo_unitario) || 0)}
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono-num tabular-nums font-extrabold text-[#1c1917] whitespace-nowrap">
+                            {m.saldo_resultante}
+                          </td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            {!isAnulado ? (
+                              <div className="inline-flex items-center gap-1.5">
                                 <button
                                   type="button"
-                                  onClick={() => onImportToPos(cot)}
-                                  title="Jalar esta cotización a Nueva Venta para cobrarla"
-                                  className="h-7 px-3 rounded-lg bg-emerald-50 hover:bg-emerald-600 text-emerald-800 hover:text-white border border-emerald-200 hover:border-emerald-600 text-[11px] font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer"
+                                  onClick={() => openEditMovementModal(m)}
+                                  title="Editar movimiento y recalcular stock atómicamente"
+                                  className="h-7 px-2.5 rounded-lg bg-[#f7f6f4] hover:bg-neutral-200 border border-neutral-200 text-neutral-700 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
                                 >
-                                  <span>Jalar a Venta</span>
-                                  <ArrowRight className="w-3 h-3" />
+                                  <Edit3 className="w-3 h-3" />
+                                  Editar
                                 </button>
-                              )}
-                            </div>
+                                <button
+                                  type="button"
+                                  disabled={annullingMovementId === m.id}
+                                  onClick={() => handleAnnulMovement(m)}
+                                  title="Anular movimiento y revertir stock atómicamente"
+                                  className="h-7 px-2.5 rounded-lg bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                >
+                                  {annullingMovementId === m.id ? (
+                                    <Loader2 className="w-3 h-3 animate-spin" />
+                                  ) : (
+                                    <Ban className="w-3 h-3" />
+                                  )}
+                                  Anular
+                                </button>
+                                {currentUser.rol === 'admin' && (
+                                  <button
+                                    type="button"
+                                    disabled={deletingMovementId === m.id}
+                                    onClick={() => handleDeleteMovement(m)}
+                                    title="Eliminar movimiento y recalcular stock y saldos atómicamente (Solo Admin)"
+                                    className="h-7 px-2 rounded-lg bg-white hover:bg-red-50 border border-neutral-200 hover:border-red-200 text-neutral-600 hover:text-red-700 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                  >
+                                    {deletingMovementId === m.id ? (
+                                      <Loader2 className="w-3 h-3 animate-spin" />
+                                    ) : (
+                                      <Trash2 className="w-3 h-3" />
+                                    )}
+                                  </button>
+                                )}
+                              </div>
+                            ) : (
+                              <div className="inline-flex items-center gap-1.5">
+                                <span className="text-[11px] text-neutral-400">Revertido</span>
+                                {currentUser.rol === 'admin' && (
+                                  <button
+                                    type="button"
+                                    disabled={deletingMovementId === m.id}
+                                    onClick={() => handleDeleteMovement(m)}
+                                    title="Eliminar registro anulado de Supabase (Solo Admin)"
+                                    className="h-7 px-2 rounded-lg bg-white hover:bg-red-50 border border-neutral-200 hover:border-red-200 text-neutral-500 hover:text-red-700 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                  >
+                                    {deletingMovementId === m.id ? (
+                                      <Loader2 className="w-3 h-3 animate-spin" />
+                                    ) : (
+                                      <Trash2 className="w-3 h-3" />
+                                    )}
+                                  </button>
+                                )}
+                              </div>
+                            )}
                           </td>
                         </tr>
                       );
@@ -2088,57 +3032,371 @@ export const KardexView: React.FC<KardexViewProps> = ({
             )}
           </div>
         )}
+
+        {subTab === 'bitacora' && (
+          <BitacoraEventos
+            productos={productos}
+            compras={compras}
+            ventas={ventas}
+            usuarios={usuarios}
+            company={companySafe}
+            logos={logosSafe}
+            onSelectProduct={(p) => setKardexProduct(p)}
+            onNotify={onNotify}
+          />
+        )}
+        </div>
       </div>
 
-      {/* MODAL 1: ENLARGED LIGHT MULTI-PRODUCT SUPPLIER ENTRY / COMPRA MODAL */}
+      {/* MODAL 1: SIMPLIFIED CALM NEUTRAL SUPPLIER ENTRY / COMPRA MODAL */}
       {entryModalOpen &&
         createPortal(
           <div className="fixed inset-0 z-[100] flex items-center justify-center p-3 sm:p-5 bg-black/50 backdrop-blur-xs overflow-y-auto">
-            <div className="w-full max-w-7xl mx-auto my-auto bg-white rounded-3xl shadow-2xl border border-neutral-200 max-h-[calc(100dvh-2rem)] flex flex-col overflow-hidden">
-              {/* Light Executive Header */}
-              <div className="px-6 sm:px-7 py-4 bg-white border-b border-neutral-200 flex items-center justify-between gap-4 shrink-0">
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <h3 className="font-display text-lg sm:text-xl font-extrabold text-[#1c1917] truncate">
-                      Ingreso de Productos y Compra a Proveedor
-                    </h3>
-                    <span className="px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 font-mono-num text-xs font-bold">
-                      TC: S/ {tipoCambio.toFixed(3)}
-                    </span>
-                    <span className="px-2.5 py-0.5 rounded-full bg-[#f7f6f4] border border-neutral-200 text-neutral-700 text-xs font-semibold">
-                      Redondeo: {roundingLabel}
-                    </span>
+            <div className="w-full max-w-6xl mx-auto my-auto bg-white rounded-3xl shadow-2xl border border-neutral-200 max-h-[calc(100dvh-2rem)] flex flex-col overflow-hidden">
+              {/* Calm Neutral Header (matching POS modal palette) */}
+              <div className="px-6 py-4 bg-white border-b border-neutral-200 space-y-3 shrink-0">
+                <div className="flex items-center justify-between gap-4">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="font-display text-lg font-extrabold text-[#1c1917] truncate">
+                        {entryModalMode === 'productos'
+                          ? 'Ingreso de Productos y Compra a Proveedor'
+                          : 'Registro de Servicios Técnicos y Precios'}
+                      </h3>
+                      <span className="px-2.5 py-0.5 rounded-full bg-[#f7f6f4] border border-neutral-200 text-[#1c1917] font-mono-num text-xs font-semibold">
+                        TC S/ {tipoCambio.toFixed(3)}
+                      </span>
+                      {entryModalMode === 'productos' && (
+                        <span className="px-2.5 py-0.5 rounded-full bg-[#f7f6f4] border border-neutral-200 text-neutral-600 text-xs font-medium">
+                          Redondeo: {roundingLabel}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-neutral-500 mt-0.5">
+                      {entryModalMode === 'productos'
+                        ? 'Completa los datos del comprobante del proveedor y agrega los productos ingresados.'
+                        : 'Registra servicios técnicos y administra sus precios de venta para usarlos en POS y Cotizaciones.'}
+                    </p>
                   </div>
-                  <p className="text-xs sm:text-sm text-neutral-500 mt-0.5">
-                    Registra uno o varios productos del mismo proveedor con IGV configurable, precios en S/ y USD y series S/N.
-                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setEntryModalOpen(false)}
+                    title="Cerrar ventana"
+                    className="w-9 h-9 rounded-full bg-[#f7f6f4] hover:bg-neutral-200 text-neutral-600 flex items-center justify-center cursor-pointer shrink-0 transition-colors"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setEntryModalOpen(false)}
-                  title="Cerrar ventana"
-                  className="w-9 h-9 rounded-full bg-[#f7f6f4] hover:bg-neutral-200 text-neutral-600 flex items-center justify-center cursor-pointer shrink-0 transition-colors"
-                >
-                  <X className="w-5 h-5" />
-                </button>
+
+                {/* Internal Mode Switcher: Productos vs Servicios y Precios */}
+                <div className="inline-flex items-center gap-1 p-1 rounded-2xl bg-[#f7f6f4] border border-neutral-200">
+                  <button
+                    type="button"
+                    onClick={() => setEntryModalMode('productos')}
+                    className={`h-9 px-4 rounded-xl text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                      entryModalMode === 'productos'
+                        ? 'bg-[#2c2825] text-white shadow-2xs'
+                        : 'text-neutral-700 hover:text-[#1c1917] hover:bg-white'
+                    }`}
+                  >
+                    <Package className="w-3.5 h-3.5" />
+                    <span>Productos / Compra</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEntryModalMode('servicios');
+                      if (!srvCode.trim()) setSrvCode(generateNextServiceCode());
+                    }}
+                    className={`h-9 px-4 rounded-xl text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                      entryModalMode === 'servicios'
+                        ? 'bg-[#2c2825] text-white shadow-2xs'
+                        : 'text-neutral-700 hover:text-[#1c1917] hover:bg-white'
+                    }`}
+                  >
+                    <Wrench className="w-3.5 h-3.5" />
+                    <span>Servicios y Precios</span>
+                    <span
+                      className={`px-1.5 py-0.5 rounded-full font-mono-num text-[11px] font-bold ${
+                        entryModalMode === 'servicios'
+                          ? 'bg-white/15 text-white'
+                          : 'bg-white border border-neutral-200 text-[#1c1917]'
+                      }`}
+                    >
+                      {registeredServices.length}
+                    </span>
+                  </button>
+                </div>
               </div>
 
+              {entryModalMode === 'servicios' ? (
+                <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+                  <div className="flex-1 min-h-0 overflow-y-auto px-5 sm:px-6 py-5 space-y-5 bg-[#faf9f7]">
+                    {/* Form: Registrar Nuevo Servicio */}
+                    <form
+                      onSubmit={handleSaveServiceEntry}
+                      className="rounded-2xl bg-white border border-neutral-200 p-5 space-y-4"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-neutral-100">
+                        <div className="flex items-center gap-2">
+                          <span className="w-6 h-6 rounded-lg bg-[#2c2825] text-white text-xs font-bold flex items-center justify-center shrink-0">
+                            <Wrench className="w-3.5 h-3.5" />
+                          </span>
+                          <h4 className="font-display text-sm font-bold text-[#1c1917]">
+                            Nuevo Servicio Técnico
+                          </h4>
+                        </div>
+                        <span className="text-[11px] text-neutral-500">
+                          Se habilitará automáticamente para búsqueda en Nueva Venta y Cotizaciones
+                        </span>
+                      </div>
+
+                      {/* Quick Templates */}
+                      <div className="space-y-1.5">
+                        <p className="text-[11px] font-semibold text-neutral-500">
+                          Plantillas frecuentes (1 clic para rellenar):
+                        </p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {COMMON_SERVICE_TEMPLATES.map((tpl) => (
+                            <button
+                              key={tpl.nombre}
+                              type="button"
+                              onClick={() => {
+                                setSrvNombre(tpl.nombre);
+                                setSrvPrecioVenta(String(tpl.precioSugerido));
+                                if (!srvCode.trim()) setSrvCode(generateNextServiceCode());
+                              }}
+                              className="px-3 py-1.5 rounded-xl bg-[#f7f6f4] hover:bg-neutral-200/80 border border-neutral-200 text-xs font-semibold text-[#1c1917] transition-colors cursor-pointer"
+                            >
+                              {tpl.nombre} ·{' '}
+                              <span className="font-mono-num text-neutral-600">
+                                S/ {tpl.precioSugerido}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                        <div className="sm:col-span-3">
+                          <label className="block text-xs font-semibold text-neutral-600 mb-1">
+                            Código / SKU *
+                          </label>
+                          <div className="flex gap-1.5">
+                            <input
+                              type="text"
+                              required
+                              value={srvCode}
+                              onChange={(e) => setSrvCode(e.target.value.toUpperCase())}
+                              placeholder="SRV-0001"
+                              className="flex-1 min-w-0 h-10 px-3 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white font-mono-num text-sm font-bold text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setSrvCode(generateNextServiceCode())}
+                              title="Generar código correlativo"
+                              className="h-10 px-2.5 rounded-xl bg-[#f7f6f4] hover:bg-neutral-200 border border-neutral-200 text-neutral-700 cursor-pointer shrink-0"
+                            >
+                              <Wand2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="sm:col-span-5">
+                          <label className="block text-xs font-semibold text-neutral-600 mb-1">
+                            Nombre del Servicio *
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            value={srvNombre}
+                            onChange={(e) => setSrvNombre(e.target.value)}
+                            placeholder="Ej. Mantenimiento Preventivo Laptop, Instalación Windows..."
+                            className="w-full h-10 px-3 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white text-sm font-semibold text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
+                          />
+                        </div>
+
+                        <div className="sm:col-span-2">
+                          <label className="block text-xs font-semibold text-neutral-600 mb-1">
+                            Precio Venta (S/) *
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.50"
+                            required
+                            value={srvPrecioVenta}
+                            onChange={(e) => setSrvPrecioVenta(e.target.value)}
+                            placeholder="0.00"
+                            className="w-full h-10 px-3 rounded-xl border border-neutral-300 bg-white font-mono-num text-sm font-extrabold text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
+                          />
+                        </div>
+
+                        <div className="sm:col-span-2">
+                          <label className="block text-xs font-semibold text-neutral-600 mb-1">
+                            Costo Ref. (S/)
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.50"
+                            value={srvCostoRef}
+                            onChange={(e) => setSrvCostoRef(e.target.value)}
+                            placeholder="0.00"
+                            className="w-full h-10 px-3 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white font-mono-num text-sm font-semibold text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
+                          />
+                        </div>
+
+                        <div className="sm:col-span-9">
+                          <label className="block text-xs font-semibold text-neutral-600 mb-1">
+                            Detalle / Alcance del Servicio (Opcional)
+                          </label>
+                          <input
+                            type="text"
+                            value={srvDescripcion}
+                            onChange={(e) => setSrvDescripcion(e.target.value)}
+                            placeholder="Ej. Incluye limpieza interna, cambio de pasta térmica y pruebas de temperatura"
+                            className="w-full h-10 px-3 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white text-sm text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
+                          />
+                        </div>
+
+                        <div className="sm:col-span-3 flex items-end">
+                          <button
+                            type="submit"
+                            disabled={savingService}
+                            className="w-full h-10 px-4 rounded-xl bg-[#2c2825] hover:bg-[#1c1917] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
+                          >
+                            {savingService ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : (
+                              <Plus className="w-4 h-4" />
+                            )}
+                            <span>Guardar Servicio</span>
+                          </button>
+                        </div>
+                      </div>
+                    </form>
+
+                    {/* Existing Services Price List */}
+                    <div className="rounded-2xl bg-white border border-neutral-200 overflow-hidden">
+                      <div className="px-5 py-3.5 border-b border-neutral-100 flex items-center justify-between gap-2">
+                        <h4 className="font-display text-sm font-bold text-[#1c1917]">
+                          Servicios Registrados ({registeredServices.length})
+                        </h4>
+                        <span className="text-[11px] text-neutral-500">
+                          Puedes ajustar precios directamente y guardar
+                        </span>
+                      </div>
+                      {registeredServices.length === 0 ? (
+                        <div className="py-10 px-6 text-center text-xs text-neutral-500">
+                          Aún no hay servicios registrados. Usa el formulario o una plantilla rápida arriba.
+                        </div>
+                      ) : (
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left border-collapse text-xs">
+                            <thead className="bg-[#f9f8f6] border-b border-neutral-200 text-[11px] font-bold text-neutral-500 uppercase">
+                              <tr>
+                                <th className="py-2.5 pl-5 pr-3">Código</th>
+                                <th className="py-2.5 pr-3">Servicio</th>
+                                <th className="py-2.5 pr-3 text-right">Ref. USD</th>
+                                <th className="py-2.5 pr-3 text-right">Precio Venta (S/)</th>
+                                <th className="py-2.5 pl-2 pr-5 text-right">Guardar</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-neutral-100">
+                              {registeredServices.map((srv) => {
+                                const draftVal = srvPriceDrafts[srv.id] ?? String(srv.precio_venta ?? 0);
+                                const parsedDraft = parseFloat(draftVal);
+                                const hasChanged =
+                                  srvPriceDrafts[srv.id] !== undefined &&
+                                  Number.isFinite(parsedDraft) &&
+                                  Math.abs(parsedDraft - (Number(srv.precio_venta) || 0)) > 0.001;
+                                return (
+                                  <tr key={srv.id} className="hover:bg-[#faf9f7]">
+                                    <td className="py-3 pl-5 pr-3 font-mono-num font-bold text-[#1c1917] whitespace-nowrap">
+                                      {srv.cod_prod}
+                                    </td>
+                                    <td className="py-3 pr-3">
+                                      <p className="font-semibold text-[#1c1917]">{srv.producto}</p>
+                                      {srv.especificaciones && (
+                                        <p className="text-[11px] text-neutral-500 truncate max-w-md">
+                                          {srv.especificaciones}
+                                        </p>
+                                      )}
+                                    </td>
+                                    <td className="py-3 pr-3 text-right font-mono-num text-neutral-500 whitespace-nowrap">
+                                      {formatUSD(Number.isFinite(parsedDraft) ? parsedDraft : srv.precio_venta, tipoCambio)}
+                                    </td>
+                                    <td className="py-3 pr-3 text-right whitespace-nowrap">
+                                      <input
+                                        type="number"
+                                        min="0"
+                                        step="0.50"
+                                        value={draftVal}
+                                        onChange={(e) =>
+                                          setSrvPriceDrafts((prev) => ({
+                                            ...prev,
+                                            [srv.id]: e.target.value,
+                                          }))
+                                        }
+                                        className="w-24 h-8 px-2.5 rounded-lg border border-neutral-300 bg-white font-mono-num text-xs font-bold text-right text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
+                                      />
+                                    </td>
+                                    <td className="py-3 pl-2 pr-5 text-right whitespace-nowrap">
+                                      <button
+                                        type="button"
+                                        disabled={!hasChanged || updatingSrvId === srv.id}
+                                        onClick={() => handleQuickUpdateServicePrice(srv)}
+                                        className="h-8 px-3 rounded-full bg-[#2c2825] hover:bg-emerald-600 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
+                                      >
+                                        {updatingSrvId === srv.id ? (
+                                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                        ) : (
+                                          <Check className="w-3.5 h-3.5" />
+                                        )}
+                                        <span>Actualizar</span>
+                                      </button>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="px-6 py-3.5 border-t border-neutral-200 bg-white flex items-center justify-between shrink-0">
+                    <span className="text-xs text-neutral-500">
+                      Los servicios no descuentan stock y su precio también puede ajustarse en cada venta.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setEntryModalOpen(false)}
+                      className="h-10 px-5 rounded-full bg-[#f7f6f4] border border-neutral-200 hover:bg-neutral-200 text-xs font-semibold text-neutral-700 cursor-pointer transition-colors"
+                    >
+                      Cerrar
+                    </button>
+                  </div>
+                </div>
+              ) : (
               <form onSubmit={handleSubmitSupplierEntry} className="flex-1 min-h-0 flex flex-col overflow-hidden">
-                <div className="flex-1 min-h-0 overflow-y-auto px-5 sm:px-7 py-5 space-y-6 bg-[#faf9f7]">
-                  {/* SECTION 1: DATOS DE COMPRA Y TRAZABILIDAD DEL PROVEEDOR */}
-                  <div className="rounded-2xl bg-white border border-neutral-200/90 p-5 shadow-2xs space-y-4">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2.5">
-                        <span className="w-6 h-6 rounded-full bg-emerald-100 text-emerald-800 text-xs font-extrabold flex items-center justify-center shrink-0">
+                <div className="flex-1 min-h-0 overflow-y-auto px-5 sm:px-6 py-5 space-y-5 bg-[#faf9f7]">
+                  {/* SECTION 1: PROVEEDOR Y COMPROBANTE */}
+                  <div className="rounded-2xl bg-white border border-neutral-200 p-5 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-neutral-100">
+                      <div className="flex items-center gap-2">
+                        <span className="w-6 h-6 rounded-lg bg-[#2c2825] text-white text-xs font-bold flex items-center justify-center shrink-0">
                           1
                         </span>
-                        <h4 className="font-display text-sm sm:text-base font-bold text-[#1c1917]">
-                          Datos de Compra y Trazabilidad del Proveedor
+                        <h4 className="font-display text-sm font-bold text-[#1c1917]">
+                          Proveedor y Comprobante
                         </h4>
                       </div>
                       {frequentSuppliers.length > 0 && (
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-xs text-neutral-400 mr-1">Frecuentes:</span>
+                          <span className="text-[11px] text-neutral-400">Frecuentes:</span>
                           {frequentSuppliers.slice(0, 4).map((sup) => (
                             <button
                               key={sup.nombre}
@@ -2147,7 +3405,7 @@ export const KardexView: React.FC<KardexViewProps> = ({
                                 setProveedorNombre(sup.nombre);
                                 if (sup.ruc) setProveedorRuc(sup.ruc);
                               }}
-                              className="px-3 py-1 rounded-full bg-[#f7f6f4] hover:bg-emerald-50 hover:text-emerald-800 hover:border-emerald-300 border border-neutral-200 text-xs font-semibold text-neutral-700 transition-colors cursor-pointer"
+                              className="px-2.5 py-1 rounded-lg bg-[#f7f6f4] hover:bg-neutral-200/80 border border-neutral-200 text-[11px] font-semibold text-neutral-700 transition-colors cursor-pointer"
                             >
                               {sup.nombre}
                             </button>
@@ -2156,10 +3414,10 @@ export const KardexView: React.FC<KardexViewProps> = ({
                       )}
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-3.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
                       <div className="sm:col-span-3">
-                        <label className="block text-xs sm:text-[13px] font-semibold text-neutral-700 mb-1.5">
-                          RUC Proveedor (Opcional)
+                        <label className="block text-xs font-semibold text-neutral-600 mb-1">
+                          RUC Proveedor
                         </label>
                         <div className="flex gap-1.5">
                           <input
@@ -2168,14 +3426,14 @@ export const KardexView: React.FC<KardexViewProps> = ({
                             value={proveedorRuc}
                             onChange={(e) => setProveedorRuc(e.target.value.replace(/\D/g, ''))}
                             placeholder="20100123456"
-                            className="flex-1 min-w-0 h-11 px-3.5 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white font-mono-num text-sm font-bold text-[#1c1917] focus:outline-none focus:border-emerald-500"
+                            className="flex-1 min-w-0 h-10 px-3 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white font-mono-num text-sm font-semibold text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
                           />
                           <button
                             type="button"
                             disabled={lookingUpRuc}
                             onClick={handleLookupSupplierRuc}
                             title="Consultar RUC en SUNAT"
-                            className="h-11 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer shrink-0 disabled:opacity-50 transition-colors"
+                            className="h-10 px-3 rounded-xl bg-[#2c2825] hover:bg-[#1c1917] text-white cursor-pointer shrink-0 disabled:opacity-50 transition-colors"
                           >
                             {lookingUpRuc ? (
                               <Loader2 className="w-4 h-4 animate-spin" />
@@ -2187,26 +3445,26 @@ export const KardexView: React.FC<KardexViewProps> = ({
                       </div>
 
                       <div className="sm:col-span-4">
-                        <label className="block text-xs sm:text-[13px] font-semibold text-neutral-700 mb-1.5">
+                        <label className="block text-xs font-semibold text-neutral-600 mb-1">
                           Proveedor / Razón Social
                         </label>
                         <input
                           type="text"
                           value={proveedorNombre}
                           onChange={(e) => setProveedorNombre(e.target.value)}
-                          placeholder="Deltron, Intcomex, Maxima, Grupo Deltron..."
-                          className="w-full h-11 px-3.5 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white text-sm font-semibold text-[#1c1917] focus:outline-none focus:border-emerald-500"
+                          placeholder="Deltron, Intcomex, Maxima..."
+                          className="w-full h-10 px-3 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white text-sm font-semibold text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
                         />
                       </div>
 
                       <div className="sm:col-span-2">
-                        <label className="block text-xs sm:text-[13px] font-semibold text-neutral-700 mb-1.5">
-                          Tipo Comprobante
+                        <label className="block text-xs font-semibold text-neutral-600 mb-1">
+                          Comprobante
                         </label>
                         <select
                           value={tipoComprobante}
                           onChange={(e) => setTipoComprobante(e.target.value)}
-                          className="w-full h-11 px-3 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white text-sm font-semibold text-[#1c1917] focus:outline-none focus:border-emerald-500 cursor-pointer"
+                          className="w-full h-10 px-3 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white text-sm font-semibold text-[#1c1917] focus:outline-none focus:border-[#2c2825] cursor-pointer"
                         >
                           {COMPROBANTE_TYPES.map((t) => (
                             <option key={t} value={t}>
@@ -2216,9 +3474,9 @@ export const KardexView: React.FC<KardexViewProps> = ({
                         </select>
                       </div>
 
-                      <div className="sm:col-span-3 grid grid-cols-2 gap-2.5">
+                      <div className="sm:col-span-3 grid grid-cols-2 gap-2">
                         <div>
-                          <label className="block text-xs sm:text-[13px] font-semibold text-neutral-700 mb-1.5">
+                          <label className="block text-xs font-semibold text-neutral-600 mb-1">
                             Serie y N°
                           </label>
                           <input
@@ -2226,47 +3484,46 @@ export const KardexView: React.FC<KardexViewProps> = ({
                             value={serieComprobante}
                             onChange={(e) => setSerieComprobante(e.target.value)}
                             placeholder="F001-4521"
-                            className="w-full h-11 px-3 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white font-mono-num text-sm font-semibold text-[#1c1917] focus:outline-none focus:border-emerald-500"
+                            className="w-full h-10 px-3 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white font-mono-num text-sm font-semibold text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
                           />
                         </div>
                         <div>
-                          <label className="block text-xs sm:text-[13px] font-semibold text-neutral-700 mb-1.5">
-                            Fecha Compra
+                          <label className="block text-xs font-semibold text-neutral-600 mb-1">
+                            Fecha
                           </label>
                           <input
                             type="date"
                             value={fechaCompra}
                             onChange={(e) => setFechaCompra(e.target.value)}
-                            className="w-full h-11 px-2.5 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white font-mono-num text-xs sm:text-sm text-[#1c1917] focus:outline-none focus:border-emerald-500"
+                            className="w-full h-10 px-2.5 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white font-mono-num text-xs sm:text-sm text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
                           />
                         </div>
                       </div>
                     </div>
                   </div>
 
-                  {/* SECTION 2: LISTA DE PRODUCTOS COMPRADOS DE ESTE PROVEEDOR (SINGLE TOP ADD BUTTON) */}
-                  <div className="space-y-4">
+                  {/* SECTION 2: PRODUCTOS INGRESADOS */}
+                  <div className="space-y-3.5">
                     <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex items-center gap-2.5">
-                        <span className="w-6 h-6 rounded-full bg-emerald-600 text-white text-xs font-extrabold flex items-center justify-center shrink-0">
+                      <div className="flex items-center gap-2">
+                        <span className="w-6 h-6 rounded-lg bg-[#2c2825] text-white text-xs font-bold flex items-center justify-center shrink-0">
                           2
                         </span>
-                        <h4 className="font-display text-sm sm:text-base font-bold text-[#1c1917]">
-                          Productos Comprados de este Proveedor ({entryLines.length})
+                        <h4 className="font-display text-sm font-bold text-[#1c1917]">
+                          Detalle de Productos ({entryLines.length})
                         </h4>
                       </div>
                       <button
                         type="button"
                         onClick={handleAddEntryLine}
-                        title="Añadir una nueva fila de producto en esta misma compra de proveedor"
-                        className="h-10 px-4 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white text-xs sm:text-sm font-bold inline-flex items-center gap-2 cursor-pointer shadow-xs transition-colors"
+                        className="h-9 px-4 rounded-xl bg-white hover:bg-[#f7f6f4] border border-neutral-300 text-[#1c1917] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
                       >
-                        <Plus className="w-4 h-4" />
+                        <Plus className="w-3.5 h-3.5" />
                         <span>Agregar otro producto</span>
                       </button>
                     </div>
 
-                    <div className="space-y-4">
+                    <div className="space-y-3.5">
                       {entryLines.map((line, idx) => {
                         const calc = computeLinePricing(
                           line.costoUsdBase,
@@ -2275,6 +3532,11 @@ export const KardexView: React.FC<KardexViewProps> = ({
                         );
                         const qty = Math.max(0, parseInt(line.cantidad, 10) || 0);
                         const serials = parseSerialNumbers(line.serialesTexto);
+                        const lineValidation = entrySerialValidation.byLine.get(line.key) || {
+                          conflicts: [],
+                          conflictSet: new Set<string>(),
+                        };
+                        const lineHasSerialConflict = lineValidation.conflicts.length > 0;
                         const lineSubtotalPen = calc.costoTotalPen * qty;
                         const activePvPen =
                           parseFloat(line.precioVenta) || calc.precioReferencialPen;
@@ -2282,15 +3544,17 @@ export const KardexView: React.FC<KardexViewProps> = ({
                         return (
                           <div
                             key={line.key}
-                            className="rounded-2xl border border-neutral-200/90 bg-white p-5 shadow-2xs space-y-4"
+                            className={`rounded-2xl border bg-white p-5 space-y-4 ${
+                              lineHasSerialConflict ? 'border-red-300' : 'border-neutral-200'
+                            }`}
                           >
-                            {/* Line Header: Index + Mode Switch + Existing Selector + Delete */}
+                            {/* Clean Row Header */}
                             <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-neutral-100">
-                              <div className="flex flex-wrap items-center gap-2.5">
-                                <span className="px-3 py-1 rounded-full bg-emerald-50 border border-emerald-200 font-mono-num text-xs font-extrabold text-emerald-900">
-                                  Producto #{idx + 1}
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="px-2.5 py-1 rounded-lg bg-[#f7f6f4] border border-neutral-200 font-mono-num text-xs font-bold text-[#1c1917]">
+                                  #{idx + 1}
                                 </span>
-                                <div className="flex items-center gap-1 p-1 bg-[#f7f6f4] border border-neutral-200/80 rounded-full">
+                                <div className="flex items-center gap-1 p-1 bg-[#f7f6f4] border border-neutral-200 rounded-xl">
                                   <button
                                     type="button"
                                     onClick={() =>
@@ -2300,13 +3564,13 @@ export const KardexView: React.FC<KardexViewProps> = ({
                                         precioManual: false,
                                       })
                                     }
-                                    className={`px-3 py-1 rounded-full text-xs font-bold cursor-pointer transition-colors ${
+                                    className={`px-3 py-1 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
                                       line.mode === 'new'
-                                        ? 'bg-white text-[#1c1917] shadow-2xs'
-                                        : 'text-neutral-500 hover:text-[#1c1917]'
+                                        ? 'bg-[#2c2825] text-white'
+                                        : 'text-neutral-600 hover:text-[#1c1917]'
                                     }`}
                                   >
-                                    Producto Nuevo
+                                    Nuevo
                                   </button>
                                   <button
                                     type="button"
@@ -2315,10 +3579,10 @@ export const KardexView: React.FC<KardexViewProps> = ({
                                         mode: 'existing',
                                       })
                                     }
-                                    className={`px-3 py-1 rounded-full text-xs font-bold cursor-pointer transition-colors ${
+                                    className={`px-3 py-1 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
                                       line.mode === 'existing'
-                                        ? 'bg-white text-[#1c1917] shadow-2xs'
-                                        : 'text-neutral-500 hover:text-[#1c1917]'
+                                        ? 'bg-[#2c2825] text-white'
+                                        : 'text-neutral-600 hover:text-[#1c1917]'
                                     }`}
                                   >
                                     Reponer Existente
@@ -2331,7 +3595,7 @@ export const KardexView: React.FC<KardexViewProps> = ({
                                     onChange={(e) =>
                                       handleSelectExistingProductForLine(line.key, e.target.value)
                                     }
-                                    className="h-9 max-w-[340px] px-3 rounded-full border border-amber-300 bg-amber-50/70 text-xs font-semibold text-[#1c1917] focus:outline-none cursor-pointer"
+                                    className="h-9 max-w-[340px] px-3 rounded-xl border border-neutral-300 bg-[#f7f6f4] text-xs font-semibold text-[#1c1917] focus:outline-none focus:border-[#2c2825] cursor-pointer"
                                   >
                                     <option value="">Seleccionar producto del Kardex...</option>
                                     {activeProducts.map((p) => (
@@ -2347,8 +3611,7 @@ export const KardexView: React.FC<KardexViewProps> = ({
                                 <button
                                   type="button"
                                   onClick={() => handleRemoveEntryLine(line.key)}
-                                  className="h-8 px-3 rounded-full bg-red-50 hover:bg-red-100 text-red-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors"
-                                  title="Quitar este producto de la compra"
+                                  className="h-8 px-3 rounded-lg bg-[#f7f6f4] hover:bg-red-50 text-neutral-600 hover:text-red-600 border border-neutral-200 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
                                   <span>Quitar</span>
@@ -2356,11 +3619,11 @@ export const KardexView: React.FC<KardexViewProps> = ({
                               )}
                             </div>
 
-                            {/* Row 1: Código, Categoría, Marca, Serie/Modelo (+ Auto-generar) */}
-                            <div className="grid grid-cols-1 sm:grid-cols-12 gap-3.5">
+                            {/* Ordered Fields Grid */}
+                            <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
                               <div className="sm:col-span-3">
-                                <label className="block text-xs sm:text-[13px] font-semibold text-neutral-700 mb-1.5">
-                                  Código / SKU
+                                <label className="block text-xs font-semibold text-neutral-600 mb-1">
+                                  Código / SKU *
                                 </label>
                                 <div className="flex gap-1.5">
                                   <input
@@ -2372,7 +3635,7 @@ export const KardexView: React.FC<KardexViewProps> = ({
                                     }
                                     placeholder="PRO-0001"
                                     required
-                                    className="flex-1 min-w-0 h-11 px-3.5 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white font-mono-num text-sm font-bold text-[#1c1917] focus:outline-none focus:border-emerald-500 read-only:opacity-75"
+                                    className="flex-1 min-w-0 h-10 px-3 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white font-mono-num text-sm font-bold text-[#1c1917] focus:outline-none focus:border-[#2c2825] read-only:opacity-75"
                                   />
                                   {line.mode === 'new' && (
                                     <button
@@ -2382,8 +3645,8 @@ export const KardexView: React.FC<KardexViewProps> = ({
                                           cod_prod: generateSku(line.categoria, idx),
                                         })
                                       }
-                                      title="Generar código SKU automático"
-                                      className="h-11 px-3 rounded-xl bg-[#f7f6f4] hover:bg-emerald-50 border border-neutral-200 hover:border-emerald-400 text-neutral-700 hover:text-emerald-800 cursor-pointer shrink-0 transition-colors"
+                                      title="Generar SKU automático"
+                                      className="h-10 px-2.5 rounded-xl bg-[#f7f6f4] hover:bg-neutral-200/80 border border-neutral-200 text-neutral-700 cursor-pointer shrink-0 transition-colors"
                                     >
                                       <Wand2 className="w-4 h-4" />
                                     </button>
@@ -2392,7 +3655,7 @@ export const KardexView: React.FC<KardexViewProps> = ({
                               </div>
 
                               <div className="sm:col-span-3">
-                                <label className="block text-xs sm:text-[13px] font-semibold text-neutral-700 mb-1.5">
+                                <label className="block text-xs font-semibold text-neutral-600 mb-1">
                                   Categoría
                                 </label>
                                 <select
@@ -2400,7 +3663,7 @@ export const KardexView: React.FC<KardexViewProps> = ({
                                   onChange={(e) =>
                                     updateEntryLine(line.key, { categoria: e.target.value })
                                   }
-                                  className="w-full h-11 px-3 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white text-sm font-semibold text-[#1c1917] focus:outline-none focus:border-emerald-500 cursor-pointer"
+                                  className="w-full h-10 px-3 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white text-sm font-semibold text-[#1c1917] focus:outline-none focus:border-[#2c2825] cursor-pointer"
                                 >
                                   {HARDWARE_CATEGORIES.map((cat) => (
                                     <option key={cat} value={cat}>
@@ -2411,7 +3674,7 @@ export const KardexView: React.FC<KardexViewProps> = ({
                               </div>
 
                               <div className="sm:col-span-3">
-                                <label className="block text-xs sm:text-[13px] font-semibold text-neutral-700 mb-1.5">
+                                <label className="block text-xs font-semibold text-neutral-600 mb-1">
                                   Marca
                                 </label>
                                 <input
@@ -2421,44 +3684,40 @@ export const KardexView: React.FC<KardexViewProps> = ({
                                     updateEntryLine(line.key, { marca: e.target.value })
                                   }
                                   placeholder="AMD, ASUS, Kingston..."
-                                  className="w-full h-11 px-3.5 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white text-sm text-[#1c1917] focus:outline-none focus:border-emerald-500"
+                                  className="w-full h-10 px-3 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white text-sm text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
                                 />
                               </div>
 
                               <div className="sm:col-span-3">
-                                <label className="block text-xs sm:text-[13px] font-semibold text-neutral-700 mb-1.5">
-                                  Serie / Modelo
+                                <label className="block text-xs font-semibold text-neutral-600 mb-1">
+                                  Cantidad *
                                 </label>
-                                <div className="flex gap-1.5">
-                                  <input
-                                    type="text"
-                                    value={line.modelo}
-                                    onChange={(e) =>
-                                      updateEntryLine(line.key, { modelo: e.target.value })
-                                    }
-                                    placeholder="Ej. 100-100000927BOX"
-                                    className="flex-1 min-w-0 h-11 px-3 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white font-mono-num text-sm text-[#1c1917] focus:outline-none focus:border-emerald-500"
-                                  />
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      updateEntryLine(line.key, {
-                                        modelo: generateAutoSeries(line.cod_prod, line.marca),
-                                      })
-                                    }
-                                    title="Generar serie automática si el producto no cuenta con serie"
-                                    className="h-11 px-3 rounded-xl bg-emerald-50 hover:bg-emerald-600 border border-emerald-200 hover:border-emerald-600 text-emerald-800 hover:text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer shrink-0 transition-colors"
-                                  >
-                                    <Wand2 className="w-3.5 h-3.5" />
-                                    <span className="hidden xl:inline">Auto</span>
-                                  </button>
-                                </div>
+                                <input
+                                  type="number"
+                                  min="1"
+                                  step="1"
+                                  value={line.cantidad}
+                                  onChange={(e) => {
+                                    const nextVal = e.target.value;
+                                    const nextQty = Math.max(1, parseInt(nextVal, 10) || 1);
+                                    const currentSingle = line.modelo.trim().toUpperCase();
+                                    const existingList = parseSerialNumbers(line.serialesTexto);
+                                    updateEntryLine(line.key, {
+                                      cantidad: nextVal,
+                                      serialesTexto:
+                                        nextQty > 1 && existingList.length === 0 && currentSingle
+                                          ? currentSingle
+                                          : line.serialesTexto,
+                                    });
+                                  }}
+                                  required
+                                  className="w-full h-10 px-3 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white font-mono-num text-sm font-bold text-center text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
+                                />
                               </div>
 
-                              {/* Full Product Name */}
                               <div className="sm:col-span-12">
-                                <label className="block text-xs sm:text-[13px] font-semibold text-neutral-700 mb-1.5">
-                                  Nombre Completo del Producto
+                                <label className="block text-xs font-semibold text-neutral-600 mb-1">
+                                  Nombre del Producto *
                                 </label>
                                 <input
                                   type="text"
@@ -2466,22 +3725,17 @@ export const KardexView: React.FC<KardexViewProps> = ({
                                   onChange={(e) =>
                                     updateEntryLine(line.key, { producto: e.target.value })
                                   }
-                                  placeholder="Ej. PROCESADOR AMD RYZEN 5 5600 3.5GHZ AM4 35MB 65W"
+                                  placeholder="Ej. PROCESADOR AMD RYZEN 5 5600 3.5GHZ AM4"
                                   required
-                                  className="w-full h-11 px-4 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white text-sm font-semibold text-[#1c1917] focus:outline-none focus:border-emerald-500"
+                                  className="w-full h-10 px-3.5 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white text-sm font-semibold text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
                                 />
                               </div>
 
-                              {/* Row 2: Costo Base USD, IGV %, Margen %, PV Soles, Cantidad */}
+                              {/* Simplified Pricing Row */}
                               <div className="sm:col-span-3">
-                                <div className="flex items-center justify-between mb-1.5">
-                                  <label className="text-xs sm:text-[13px] font-semibold text-neutral-700">
-                                    Costo Base USD
-                                  </label>
-                                  <span className="text-[11px] font-mono-num font-bold text-neutral-500">
-                                    ≈ {formatPEN(calc.costoBasePen)}
-                                  </span>
-                                </div>
+                                <label className="block text-xs font-semibold text-neutral-600 mb-1">
+                                  Costo Base (USD)
+                                </label>
                                 <input
                                   type="number"
                                   min="0"
@@ -2494,12 +3748,12 @@ export const KardexView: React.FC<KardexViewProps> = ({
                                     })
                                   }
                                   placeholder="0.00"
-                                  className="w-full h-11 px-3.5 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white font-mono-num text-sm sm:text-base font-extrabold text-[#1c1917] focus:outline-none focus:border-emerald-500"
+                                  className="w-full h-10 px-3 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white font-mono-num text-sm font-bold text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
                                 />
                               </div>
 
                               <div className="sm:col-span-2">
-                                <label className="block text-xs sm:text-[13px] font-semibold text-neutral-700 mb-1.5">
+                                <label className="block text-xs font-semibold text-neutral-600 mb-1">
                                   IGV (%)
                                 </label>
                                 <input
@@ -2515,12 +3769,12 @@ export const KardexView: React.FC<KardexViewProps> = ({
                                     })
                                   }
                                   placeholder="18"
-                                  className="w-full h-11 px-3.5 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white font-mono-num text-sm sm:text-base font-bold text-[#1c1917] focus:outline-none focus:border-emerald-500"
+                                  className="w-full h-10 px-3 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white font-mono-num text-sm font-semibold text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
                                 />
                               </div>
 
                               <div className="sm:col-span-2">
-                                <label className="block text-xs sm:text-[13px] font-semibold text-neutral-700 mb-1.5">
+                                <label className="block text-xs font-semibold text-neutral-600 mb-1">
                                   Margen (%)
                                 </label>
                                 <input
@@ -2534,14 +3788,14 @@ export const KardexView: React.FC<KardexViewProps> = ({
                                       precioManual: false,
                                     })
                                   }
-                                  className="w-full h-11 px-3.5 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white font-mono-num text-sm sm:text-base font-bold text-[#1c1917] focus:outline-none focus:border-emerald-500"
+                                  className="w-full h-10 px-3 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white font-mono-num text-sm font-semibold text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
                                 />
                               </div>
 
-                              <div className="sm:col-span-3">
-                                <div className="flex items-center justify-between mb-1.5">
-                                  <label className="text-xs sm:text-[13px] font-semibold text-neutral-700">
-                                    Precio Venta S/
+                              <div className="sm:col-span-5">
+                                <div className="flex items-center justify-between mb-1">
+                                  <label className="text-xs font-semibold text-neutral-600">
+                                    Precio Venta (S/) *
                                   </label>
                                   {calc.precioReferencialPen > 0 && (
                                     <button
@@ -2552,9 +3806,9 @@ export const KardexView: React.FC<KardexViewProps> = ({
                                           precioManual: false,
                                         })
                                       }
-                                      className="text-[11px] font-bold text-emerald-700 hover:underline cursor-pointer"
+                                      className="text-[11px] font-semibold text-neutral-500 hover:text-[#1c1917] underline cursor-pointer"
                                     >
-                                      Auto: {formatPEN(calc.precioReferencialPen)}
+                                      Usar {formatPEN(calc.precioReferencialPen)}
                                     </button>
                                   )}
                                 </div>
@@ -2574,144 +3828,287 @@ export const KardexView: React.FC<KardexViewProps> = ({
                                       ? calc.precioReferencialPen.toFixed(2)
                                       : '0.00'
                                   }
-                                  className="w-full h-11 px-3.5 rounded-xl border border-emerald-300 bg-emerald-50/40 focus:bg-white font-mono-num text-sm sm:text-base font-extrabold text-[#1c1917] focus:outline-none focus:border-emerald-600"
-                                />
-                              </div>
-
-                              <div className="sm:col-span-2">
-                                <label className="block text-xs sm:text-[13px] font-semibold text-neutral-700 mb-1.5">
-                                  Cantidad
-                                </label>
-                                <input
-                                  type="number"
-                                  min="1"
-                                  step="1"
-                                  value={line.cantidad}
-                                  onChange={(e) =>
-                                    updateEntryLine(line.key, { cantidad: e.target.value })
-                                  }
-                                  required
-                                  className="w-full h-11 px-3 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white font-mono-num text-sm sm:text-base font-extrabold text-center text-[#1c1917] focus:outline-none focus:border-emerald-500"
+                                  className="w-full h-10 px-3 rounded-xl border border-neutral-300 bg-white font-mono-num text-sm font-extrabold text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
                                 />
                               </div>
                             </div>
 
-                            {/* Live Light Cost & Sale Pricing Breakdown Strip (Large & Readable) */}
-                            <div className="rounded-2xl bg-[#f7f6f4] border border-neutral-200/90 p-3.5 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-                              <div className="bg-white rounded-xl px-3 py-2 border border-neutral-200/70">
-                                <p className="text-[11px] font-semibold text-neutral-500">
-                                  Costo Base S/
-                                </p>
-                                <p className="font-mono-num text-sm sm:text-base font-extrabold text-[#1c1917] mt-0.5">
-                                  {formatPEN(calc.costoBasePen)}
-                                </p>
-                              </div>
-
-                              <div className="bg-white rounded-xl px-3 py-2 border border-neutral-200/70">
-                                <p className="text-[11px] font-semibold text-neutral-500">
-                                  Costo + IGV ({calc.igvPct}%) USD
-                                </p>
-                                <p className="font-mono-num text-sm sm:text-base font-extrabold text-[#1c1917] mt-0.5">
-                                  {formatRawUSD(calc.usdConIgv)}
-                                </p>
-                              </div>
-
-                              <div className="bg-white rounded-xl px-3 py-2 border border-amber-200/80">
-                                <p className="text-[11px] font-semibold text-amber-800">
-                                  Costo + IGV S/
-                                </p>
-                                <p className="font-mono-num text-sm sm:text-base font-extrabold text-amber-900 mt-0.5">
+                            {/* Simple, Clean 3-Value Price Strip (Soles Only) */}
+                            <div className="rounded-xl bg-[#f7f6f4] border border-neutral-200/80 px-4 py-2.5 flex flex-wrap items-center justify-between gap-x-6 gap-y-1.5 text-xs">
+                              <div>
+                                <span className="text-neutral-500">Costo Unit.: </span>
+                                <strong className="font-mono-num text-[#1c1917]">
                                   {formatPEN(calc.costoTotalPen)}
-                                </p>
+                                </strong>
                               </div>
-
-                              <div className="bg-emerald-50/70 rounded-xl px-3 py-2 border border-emerald-200">
-                                <p className="text-[11px] font-semibold text-emerald-800">
-                                  Precio Venta S/
-                                </p>
-                                <p className="font-mono-num text-sm sm:text-base font-extrabold text-emerald-900 mt-0.5">
+                              <div>
+                                <span className="text-neutral-500">Precio Venta: </span>
+                                <strong className="font-mono-num text-[#1c1917]">
                                   {formatPEN(activePvPen)}
-                                </p>
+                                </strong>
                               </div>
-
-                              <div className="bg-emerald-50/70 rounded-xl px-3 py-2 border border-emerald-200">
-                                <p className="text-[11px] font-semibold text-emerald-800">
-                                  Precio Venta USD
-                                </p>
-                                <p className="font-mono-num text-sm sm:text-base font-extrabold text-emerald-700 mt-0.5">
-                                  {formatUSD(activePvPen, tipoCambio)}
-                                </p>
-                              </div>
-
-                              <div className="bg-white rounded-xl px-3 py-2 border border-neutral-200/70">
-                                <p className="text-[11px] font-semibold text-neutral-500">
-                                  Subtotal Costo ({qty} u.)
-                                </p>
-                                <p className="font-mono-num text-sm sm:text-base font-extrabold text-[#1c1917] mt-0.5">
+                              <div>
+                                <span className="text-neutral-500">Total ({qty} u.): </span>
+                                <strong className="font-mono-num text-[#1c1917]">
                                   {formatPEN(lineSubtotalPen)}
-                                </p>
+                                </strong>
                               </div>
                             </div>
 
-                            {/* Factory Serial Numbers (S/N) + Auto-Generate S/N Button */}
-                            <div>
-                              <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
-                                <label className="text-xs sm:text-[13px] font-semibold text-neutral-700">
-                                  Números de Serie Reales de Fábrica (S/N — uno por línea o separados por coma)
-                                </label>
-                                <div className="flex flex-wrap items-center gap-2">
+                            {/* Unified Serial (S/N) Section: Manual, Barcode Scanner Gun, or Auto-Generate */}
+                            {qty <= 1 ? (
+                              <div className="rounded-xl bg-[#faf9f7] border border-neutral-200/80 p-3.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                                  <label className="text-xs font-semibold text-neutral-700 flex items-center gap-1.5">
+                                    <ScanBarcode className="w-3.5 h-3.5 text-neutral-500" />
+                                    <span>Serie (S/N) — manual, pistola lectora o generada</span>
+                                  </label>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleGenerateMissingSerialsForLine(line, 1)}
+                                    className="h-7 px-2.5 rounded-lg bg-white hover:bg-neutral-100 text-[#1c1917] border border-neutral-300 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                                  >
+                                    <Wand2 className="w-3 h-3" />
+                                    <span>Generar Serie</span>
+                                  </button>
+                                </div>
+                                <input
+                                  type="text"
+                                  value={line.modelo}
+                                  onChange={(e) => {
+                                    const val = e.target.value.toUpperCase();
+                                    updateEntryLine(line.key, {
+                                      modelo: val,
+                                      serialesTexto: val.trim(),
+                                    });
+                                  }}
+                                  onKeyDown={(e) => {
+                                    // Prevent barcode scanner gun's trailing Enter from submitting the whole form
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      const val = line.modelo.trim().toUpperCase();
+                                      const existingOwner = val ? activeSerialOwnerMap.get(val) : undefined;
+                                      if (existingOwner) {
+                                        onNotify({
+                                          type: 'error',
+                                          title: 'Serie ya existe en el Kardex',
+                                          message: `La serie "${val}" ya está activa en ${existingOwner.cod_prod} · ${existingOwner.producto}.`,
+                                        });
+                                      }
+                                      updateEntryLine(line.key, {
+                                        modelo: val,
+                                        serialesTexto: val,
+                                      });
+                                    }
+                                  }}
+                                  placeholder="Escanea con pistola de barras, escribe la serie o presiona Generar..."
+                                  className={`w-full h-10 px-3 rounded-xl border font-mono-num text-sm font-semibold placeholder:text-neutral-400 focus:outline-none ${
+                                    lineHasSerialConflict
+                                      ? 'border-red-400 bg-red-50/40 text-red-900 focus:border-red-600'
+                                      : 'border-neutral-200 bg-white text-[#1c1917] focus:border-[#2c2825]'
+                                  }`}
+                                />
+                                {lineHasSerialConflict && (
+                                  <div
+                                    role="alert"
+                                    className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700 flex items-start gap-2"
+                                  >
+                                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                                    <div className="space-y-0.5">
+                                      {lineValidation.conflicts.map((c) => (
+                                        <p key={`${line.key}-${c.serial}-${c.reason}`}>
+                                          <strong className="font-mono-num">{c.serial}</strong>:{' '}
+                                          {c.reason === 'kardex'
+                                            ? `ya existe activa en el Kardex (${c.ownerCode} · ${c.ownerName}).`
+                                            : `repetida en el Producto #${c.otherLineIndex} de este comprobante.`}
+                                        </p>
+                                      ))}
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              <div
+                                className={`rounded-xl border p-3.5 space-y-2.5 ${
+                                  lineHasSerialConflict
+                                    ? 'bg-red-50/40 border-red-300'
+                                    : serials.length >= qty
+                                    ? 'bg-emerald-50/40 border-emerald-200'
+                                    : 'bg-amber-50/40 border-amber-200'
+                                }`}
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex items-center gap-2">
+                                    <ScanBarcode className="w-4 h-4 text-[#1c1917] shrink-0" />
+                                    <div>
+                                      <p className="text-xs font-bold text-[#1c1917]">
+                                        Series del Lote ({qty} unidades) *
+                                      </p>
+                                      <p className="text-[11px] text-neutral-600">
+                                        Escanea cada unidad con pistola, escríbelas o genera las faltantes automáticamente.
+                                      </p>
+                                    </div>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span
+                                      className={`text-xs font-mono-num font-bold ${
+                                        lineHasSerialConflict
+                                          ? 'text-red-700'
+                                          : serials.length >= qty
+                                          ? 'text-emerald-700'
+                                          : 'text-amber-800'
+                                      }`}
+                                    >
+                                      {serials.length} / {qty} series
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleGenerateMissingSerialsForLine(line, qty)}
+                                      className="h-8 px-3 rounded-lg bg-[#2c2825] hover:bg-[#1c1917] text-white text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                                    >
+                                      <Wand2 className="w-3.5 h-3.5" />
+                                      <span>
+                                        {serials.length > 0 && serials.length < qty
+                                          ? `Generar ${qty - serials.length} faltantes`
+                                          : `Generar ${qty} series`}
+                                      </span>
+                                    </button>
+                                    {serials.length > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          updateEntryLine(line.key, {
+                                            serialesTexto: '',
+                                            modelo: '',
+                                          })
+                                        }
+                                        className="h-8 px-2.5 rounded-lg bg-white hover:bg-red-50 text-neutral-600 hover:text-red-700 border border-neutral-200 text-[11px] font-semibold cursor-pointer"
+                                      >
+                                        Limpiar
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+
+                                {/* Barcode Scanner Gun Quick Input (Enter adds serial without submitting form) */}
+                                <div className="flex gap-2">
+                                  <input
+                                    type="text"
+                                    value={scannerInputDrafts[line.key] || ''}
+                                    onChange={(e) =>
+                                      setScannerInputDrafts((prev) => ({
+                                        ...prev,
+                                        [line.key]: e.target.value,
+                                      }))
+                                    }
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        handleScanOrAddSerialToLine(
+                                          line,
+                                          scannerInputDrafts[line.key] || ''
+                                        );
+                                      }
+                                    }}
+                                    placeholder="Pistola lectora / Escaneo rápido: escanea o escribe una serie y presiona Enter..."
+                                    className="flex-1 h-9 px-3 rounded-xl border border-neutral-300 bg-white font-mono-num text-xs font-semibold text-[#1c1917] placeholder:text-neutral-400 focus:outline-none focus:border-[#2c2825]"
+                                  />
                                   <button
                                     type="button"
                                     onClick={() =>
-                                      updateEntryLine(line.key, {
-                                        serialesTexto: generateFactorySerials(
-                                          line.cod_prod,
-                                          Math.max(1, qty)
-                                        ),
-                                      })
+                                      handleScanOrAddSerialToLine(
+                                        line,
+                                        scannerInputDrafts[line.key] || ''
+                                      )
                                     }
-                                    title="Generar números de serie S/N automáticos para la cantidad ingresada"
-                                    className="h-7 px-3 rounded-full bg-emerald-50 hover:bg-emerald-600 text-emerald-800 hover:text-white border border-emerald-200 hover:border-emerald-600 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                                    className="h-9 px-3.5 rounded-xl bg-white hover:bg-neutral-100 border border-neutral-300 text-xs font-bold text-[#1c1917] cursor-pointer shrink-0"
                                   >
-                                    <Wand2 className="w-3 h-3" />
-                                    <span>Generar {Math.max(1, qty)} S/N auto</span>
+                                    Añadir S/N
                                   </button>
-                                  <span
-                                    className={`text-xs font-mono-num font-bold px-2.5 py-0.5 rounded-full ${
-                                      serials.length > 0 && serials.length === qty
-                                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                        : serials.length > 0
-                                        ? 'bg-amber-50 text-amber-800 border border-amber-200'
-                                        : 'bg-neutral-100 text-neutral-500'
-                                    }`}
-                                  >
-                                    {serials.length} S/N {qty > 0 ? `/ ${qty} u.` : ''}
-                                  </span>
-                                  {serials.length > 0 && serials.length !== qty && (
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        updateEntryLine(line.key, {
-                                          cantidad: String(serials.length),
-                                        })
-                                      }
-                                      className="text-xs font-bold text-[#1c1917] underline cursor-pointer"
-                                    >
-                                      Usar {serials.length} como cant.
-                                    </button>
-                                  )}
                                 </div>
+
+                                {/* Interactive Chips of Captured Serials */}
+                                {serials.length > 0 && (
+                                  <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto pt-0.5">
+                                    {serials.map((sn, snIdx) => {
+                                      const isDup = lineValidation.conflictSet.has(sn);
+                                      return (
+                                        <span
+                                          key={`${line.key}-${sn}`}
+                                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border font-mono-num text-[11px] font-semibold ${
+                                            isDup
+                                              ? 'bg-red-50 border-red-300 text-red-700'
+                                              : 'bg-white border-neutral-200 text-[#1c1917]'
+                                          }`}
+                                        >
+                                          <span className={isDup ? 'text-red-400' : 'text-neutral-400'}>
+                                            {snIdx + 1}.
+                                          </span>
+                                          <span>{sn}</span>
+                                          <button
+                                            type="button"
+                                            onClick={() => handleRemoveSerialFromLine(line, sn)}
+                                            title="Quitar serie"
+                                            className="text-neutral-400 hover:text-red-600 cursor-pointer"
+                                          >
+                                            <X className="w-3 h-3" />
+                                          </button>
+                                        </span>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+
+                                {/* Bulk Manual Paste / Edit Field */}
+                                <textarea
+                                  rows={2}
+                                  value={line.serialesTexto}
+                                  onChange={(e) => {
+                                    const raw = e.target.value;
+                                    const parsed = parseSerialNumbers(raw);
+                                    updateEntryLine(line.key, {
+                                      serialesTexto: raw,
+                                      modelo: parsed[0] || '',
+                                    });
+                                  }}
+                                  placeholder="También puedes escribir o pegar varias series (una por línea o separadas por coma)..."
+                                  className={`w-full px-3 py-2 rounded-xl border bg-white font-mono-num text-xs text-[#1c1917] focus:outline-none resize-none ${
+                                    lineHasSerialConflict
+                                      ? 'border-red-400 focus:border-red-600'
+                                      : 'border-neutral-200 focus:border-[#2c2825]'
+                                  }`}
+                                />
+
+                                {lineHasSerialConflict && (
+                                  <div
+                                    role="alert"
+                                    className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700 flex items-start gap-2"
+                                  >
+                                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                                    <div className="space-y-0.5">
+                                      <p className="font-bold">
+                                        Se detectaron {lineValidation.conflicts.length} serie(s) duplicada(s):
+                                      </p>
+                                      {lineValidation.conflicts.slice(0, 4).map((c) => (
+                                        <p key={`${line.key}-${c.serial}-${c.reason}`}>
+                                          <strong className="font-mono-num">{c.serial}</strong> —{' '}
+                                          {c.reason === 'kardex'
+                                            ? `ya existe activa en ${c.ownerCode} · ${c.ownerName}.`
+                                            : c.reason === 'same_line'
+                                            ? 'repetida dentro de este mismo listado.'
+                                            : `repetida en el Producto #${c.otherLineIndex} de este comprobante.`}
+                                        </p>
+                                      ))}
+                                      {lineValidation.conflicts.length > 4 && (
+                                        <p className="text-[11px] font-semibold">
+                                          y {lineValidation.conflicts.length - 4} serie(s) más con conflicto.
+                                        </p>
+                                      )}
+                                    </div>
+                                  </div>
+                                )}
                               </div>
-                              <textarea
-                                rows={2}
-                                value={line.serialesTexto}
-                                onChange={(e) =>
-                                  updateEntryLine(line.key, { serialesTexto: e.target.value })
-                                }
-                                placeholder="Ej. SN-RYZ5600-001, SN-RYZ5600-002 (o usa 'Generar S/N auto' si el producto no trae serie de fábrica)"
-                                className="w-full px-3.5 py-2.5 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white font-mono-num text-xs sm:text-sm text-[#1c1917] focus:outline-none focus:border-emerald-500 resize-none"
-                              />
-                            </div>
+                            )}
                           </div>
                         );
                       })}
@@ -2719,45 +4116,46 @@ export const KardexView: React.FC<KardexViewProps> = ({
                   </div>
                 </div>
 
-                {/* Sticky Footer Summary + Submit */}
-                <div className="px-6 sm:px-7 py-4 border-t border-neutral-200 bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-3 shrink-0">
-                  <div className="flex flex-wrap items-center gap-x-6 gap-y-1.5">
+                {/* Simplified Neutral Sticky Footer */}
+                <div className="px-6 py-4 border-t border-neutral-200 bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-3 shrink-0">
+                  <div className="flex flex-wrap items-center gap-x-6 gap-y-1">
                     <div>
-                      <p className="text-[11px] font-semibold text-neutral-500">Ítems / Unidades</p>
-                      <p className="font-mono-num text-sm font-bold text-[#1c1917]">
+                      <p className="text-[11px] text-neutral-500">Resumen</p>
+                      <p className="font-mono-num text-xs font-bold text-[#1c1917]">
                         {entrySummary.lineCount} prod. · {entrySummary.totalUnits} u.
-                        {entrySummary.totalSerials > 0 ? ` · ${entrySummary.totalSerials} S/N` : ''}
                       </p>
                     </div>
                     <div>
-                      <p className="text-[11px] font-semibold text-neutral-500">Base + IGV</p>
-                      <p className="font-mono-num text-sm font-semibold text-neutral-700">
-                        {formatPEN(entrySummary.baseImponible)} + {formatPEN(entrySummary.igvMonto)}
+                      <p className="text-[11px] text-neutral-500">Total Compra</p>
+                      <p className="font-mono-num text-base font-extrabold text-[#1c1917]">
+                        {formatPEN(entrySummary.totalPen)}
                       </p>
                     </div>
-                    <div>
-                      <p className="text-[11px] font-semibold text-neutral-500">Total Comprobante</p>
-                      <p className="font-mono-num text-base sm:text-lg font-extrabold text-emerald-700">
-                        {formatPEN(entrySummary.totalPen)}{' '}
-                        <span className="text-xs sm:text-sm font-semibold text-neutral-500">
-                          ({formatUSD(entrySummary.totalPen, tipoCambio)})
+                    {entrySerialValidation.hasDuplicates && (
+                      <div
+                        role="alert"
+                        className="inline-flex items-center gap-1.5 text-xs font-bold text-red-700"
+                      >
+                        <AlertTriangle className="w-4 h-4 shrink-0 text-red-600" />
+                        <span>
+                          {entrySerialValidation.totalConflicts} serie(s) duplicada(s) bloquean el registro
                         </span>
-                      </p>
-                    </div>
+                      </div>
+                    )}
                   </div>
 
-                  <div className="flex items-center gap-2.5 shrink-0">
+                  <div className="flex items-center gap-2 shrink-0">
                     <button
                       type="button"
                       onClick={() => setEntryModalOpen(false)}
-                      className="h-11 px-5 rounded-full bg-[#f7f6f4] border border-neutral-200 hover:bg-neutral-200 text-xs sm:text-sm font-semibold text-neutral-700 cursor-pointer transition-colors"
+                      className="h-10 px-5 rounded-full bg-[#f7f6f4] border border-neutral-200 hover:bg-neutral-200 text-xs font-semibold text-neutral-700 cursor-pointer transition-colors"
                     >
                       Cancelar
                     </button>
                     <button
                       type="submit"
-                      disabled={saving}
-                      className="h-11 px-6 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white text-xs sm:text-sm font-bold flex items-center gap-2 cursor-pointer disabled:opacity-50 shadow-sm transition-colors"
+                      disabled={saving || entrySerialValidation.hasDuplicates}
+                      className="h-10 px-6 rounded-full bg-[#2c2825] hover:bg-[#1c1917] text-white text-xs font-bold flex items-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                     >
                       {saving ? (
                         <Loader2 className="w-4 h-4 animate-spin" />
@@ -2769,6 +4167,7 @@ export const KardexView: React.FC<KardexViewProps> = ({
                   </div>
                 </div>
               </form>
+              )}
             </div>
           </div>,
           document.body
@@ -2842,7 +4241,7 @@ export const KardexView: React.FC<KardexViewProps> = ({
                     </div>
                     <div className="sm:col-span-3">
                       <label className="block text-[11px] font-semibold text-neutral-700 mb-1">
-                        Modelo
+                        Serie
                       </label>
                       <input
                         type="text"
@@ -2897,7 +4296,7 @@ export const KardexView: React.FC<KardexViewProps> = ({
                       </label>
                       <input
                         type="number"
-                        min="0.01"
+                        min={editEsRegalo || editCategoria === 'Regalos' ? '0' : '0.01'}
                         step="0.01"
                         value={editPrecioVenta}
                         onChange={(e) => setEditPrecioVenta(e.target.value)}
@@ -2916,6 +4315,31 @@ export const KardexView: React.FC<KardexViewProps> = ({
                         onChange={(e) => setEditStockActual(e.target.value)}
                         className="w-full h-9 px-3 rounded-xl border border-neutral-200 bg-[#f7f6f4] font-mono-num text-xs font-bold"
                       />
+                    </div>
+                    <div className="sm:col-span-12">
+                      <label className="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl border border-neutral-200 bg-[#faf9f7] hover:bg-neutral-100/80 transition-colors cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={editEsRegalo || editCategoria === 'Regalos'}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setEditEsRegalo(checked);
+                            if (checked && editCategoria !== 'Regalos') {
+                              // Keep original category or allow selling at S/ 0.00 in POS/Quotes under Regalos
+                            }
+                          }}
+                          className="w-4 h-4 rounded accent-[#2c2825] cursor-pointer"
+                        />
+                        <Gift className="w-4 h-4 text-amber-700 shrink-0" />
+                        <div className="min-w-0">
+                          <span className="block text-xs font-semibold text-[#1c1917]">
+                            Marcar como producto de regalo / cortesía
+                          </span>
+                          <span className="block text-[11px] text-neutral-500">
+                            Aparecerá en la categoría Regalos al vender o cotizar (se añadirá a S/ 0.00 manteniendo control de stock y series).
+                          </span>
+                        </div>
+                      </label>
                     </div>
                   </div>
 
@@ -2990,12 +4414,16 @@ export const KardexView: React.FC<KardexViewProps> = ({
                         className="w-full h-9 px-3 rounded-xl border border-neutral-200 bg-[#f7f6f4] font-mono-num text-xs"
                       />
                     </div>
-                    <div className="sm:col-span-12">
-                      <div className="flex items-center justify-between mb-1">
+                    <div className="sm:col-span-12 space-y-2">
+                      <div className="flex items-center justify-between">
                         <label className="text-[11px] font-semibold text-neutral-700">
                           Números de Serie en Stock (S/N)
                         </label>
-                        <span className="text-[10px] font-mono-num font-bold text-emerald-700">
+                        <span
+                          className={`text-[10px] font-mono-num font-bold ${
+                            editSerialValidation.hasConflicts ? 'text-red-700' : 'text-emerald-700'
+                          }`}
+                        >
                           {editParsedSerials.length} S/N activos
                         </span>
                       </div>
@@ -3003,8 +4431,30 @@ export const KardexView: React.FC<KardexViewProps> = ({
                         rows={3}
                         value={editSerialesTexto}
                         onChange={(e) => setEditSerialesTexto(e.target.value)}
-                        className="w-full px-3 py-2 rounded-xl border border-neutral-200 bg-[#f7f6f4] font-mono-num text-xs resize-none"
+                        className={`w-full px-3 py-2 rounded-xl border font-mono-num text-xs resize-none focus:outline-none ${
+                          editSerialValidation.hasConflicts
+                            ? 'border-red-400 bg-red-50/40 text-red-900 focus:border-red-600'
+                            : 'border-neutral-200 bg-[#f7f6f4] focus:bg-white focus:border-[#2c2825]'
+                        }`}
                       />
+                      {editSerialValidation.hasConflicts && (
+                        <div
+                          role="alert"
+                          className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700 flex items-start gap-2"
+                        >
+                          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                          <div className="space-y-0.5">
+                            {editSerialValidation.conflicts.slice(0, 4).map((c) => (
+                              <p key={`edit-${c.serial}-${c.reason}`}>
+                                <strong className="font-mono-num">{c.serial}</strong> —{' '}
+                                {c.reason === 'kardex'
+                                  ? `ya existe activa en ${c.ownerCode} · ${c.ownerName}.`
+                                  : 'repetida dentro de este producto.'}
+                              </p>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -3019,8 +4469,8 @@ export const KardexView: React.FC<KardexViewProps> = ({
                   </button>
                   <button
                     type="submit"
-                    disabled={saving}
-                    className="h-9 px-5 rounded-full bg-[#1c1917] hover:bg-emerald-600 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    disabled={saving || editSerialValidation.hasConflicts}
+                    className="h-9 px-5 rounded-full bg-[#1c1917] hover:bg-emerald-600 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
                     Guardar Cambios
@@ -3032,459 +4482,1061 @@ export const KardexView: React.FC<KardexViewProps> = ({
           document.body
         )}
 
-      {/* MODAL 3: KARDEX MOVEMENTS & SERIALS TRACEABILITY MODAL */}
+      {/* MODAL 3: EXPANSIVE KARDEX WORKSPACE MODAL (STOCK + SERIES + BITÁCORA DE EVENTOS) */}
       {kardexProduct &&
         createPortal(
-          <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 sm:p-6 bg-black/55 backdrop-blur-xs overflow-y-auto">
-            <div className="w-full max-w-3xl mx-auto my-auto bg-white rounded-3xl shadow-2xl border border-neutral-200 max-h-[calc(100dvh-3rem)] flex flex-col overflow-hidden">
-              <div className="px-6 py-4 bg-white border-b border-neutral-200 flex items-center justify-between gap-3 shrink-0">
-                <div className="min-w-0">
-                  <p className="text-xs font-mono-num font-bold text-emerald-700">
-                    {kardexProduct.cod_prod} · {kardexProduct.categoria || 'Hardware'}
-                    {kardexProduct.marca ? ` · ${kardexProduct.marca}` : ''}
-                    {kardexProduct.modelo ? ` · Mod. ${kardexProduct.modelo}` : ''}
-                  </p>
-                  <h3 className="font-display text-base sm:text-lg font-extrabold text-[#1c1917] truncate">
-                    {kardexProduct.producto}
-                  </h3>
+          <div
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setKardexProduct(null);
+            }}
+            className="fixed inset-0 z-[100] flex items-center justify-center p-2 sm:p-4 bg-black/60 backdrop-blur-xs overflow-y-auto"
+          >
+            <div className="w-[98vw] max-w-[1440px] h-[94dvh] max-h-[95dvh] mx-auto my-auto bg-white rounded-3xl shadow-2xl border border-neutral-200 flex flex-col overflow-hidden">
+              {/* Top Header + Internal Section Switcher */}
+              <div className="px-5 sm:px-8 pt-5 pb-4 bg-white border-b border-neutral-200 space-y-4 shrink-0">
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="px-2.5 py-0.5 rounded-lg bg-[#2c2825] text-white font-mono-num text-xs font-bold">
+                        {kardexProduct.cod_prod}
+                      </span>
+                      <span className="text-xs sm:text-sm font-semibold text-neutral-600">
+                        {kardexProduct.categoria || 'Hardware'}
+                        {kardexProduct.marca ? ` · ${kardexProduct.marca}` : ''}
+                        {kardexProduct.modelo ? ` · Serie ${kardexProduct.modelo}` : ''}
+                      </span>
+                      <span
+                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                          kardexProduct.estado === 'anulado'
+                            ? 'bg-red-100 text-red-800 border border-red-200'
+                            : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                        }`}
+                      >
+                        {kardexProduct.estado === 'anulado' ? 'Anulado (en historial)' : 'Activo en catálogo'}
+                      </span>
+                    </div>
+                    <h3 className="font-display text-xl sm:text-2xl font-extrabold text-[#1c1917] leading-snug mt-1.5">
+                      {kardexProduct.producto}
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setKardexProduct(null)}
+                    className="h-10 px-5 rounded-full bg-red-600 hover:bg-red-700 text-white text-xs sm:text-sm font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors shadow-xs"
+                  >
+                    <X className="w-4 h-4" />
+                    <span>Cerrar</span>
+                  </button>
+                </div>
+
+                {/* Section Navigation Bar inside Kardex Modal */}
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="inline-flex flex-wrap items-center gap-1.5 p-1 rounded-2xl bg-[#f7f6f4] border border-neutral-200">
+                    {(
+                      [
+                        {
+                          id: 'split',
+                          label: 'Vista Completa (Stock + Bitácora)',
+                          icon: FileSpreadsheet,
+                        },
+                        {
+                          id: 'stock',
+                          label: `Stock y Series S/N (${kardexProduct.seriales?.length || 0})`,
+                          icon: Package,
+                        },
+                        {
+                          id: 'historial',
+                          label: 'Bitácora de Eventos (Historial)',
+                          icon: History,
+                        },
+                      ] as const
+                    ).map((sec) => {
+                      const SecIcon = sec.icon;
+                      const active = kardexModalSection === sec.id;
+                      return (
+                        <button
+                          key={sec.id}
+                          type="button"
+                          onClick={() => setKardexModalSection(sec.id)}
+                          className={`h-9 px-4 rounded-xl text-xs sm:text-[13px] font-bold inline-flex items-center gap-2 transition-all cursor-pointer ${
+                            active
+                              ? 'bg-[#2c2825] text-white shadow-2xs'
+                              : 'text-neutral-700 hover:bg-white hover:text-[#1c1917]'
+                          }`}
+                        >
+                          <SecIcon className="w-4 h-4" />
+                          <span>{sec.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Quick Inline Stock Pill Summary when viewing only Historial */}
+                  {kardexModalSection === 'historial' && (
+                    <div className="flex flex-wrap items-center gap-2 text-xs font-mono-num">
+                      <span className="px-3 py-1 rounded-xl bg-[#f7f6f4] border border-neutral-200 font-bold text-[#1c1917]">
+                        Stock: {kardexProduct.stock_actual} u.
+                      </span>
+                      <span className="px-3 py-1 rounded-xl bg-emerald-50 border border-emerald-200 font-extrabold text-emerald-800">
+                        PV: {formatPEN(kardexProduct.precio_venta)}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Main Expansive Workspace Body */}
+              <div className="flex-1 min-h-0 overflow-hidden bg-[#faf9f7]">
+                {kardexModalSection === 'split' && (
+                  <div className="h-full grid grid-cols-1 lg:grid-cols-12 overflow-y-auto lg:overflow-hidden">
+                    {/* Left Column: Stock KPIs, Margin, Supplier & Available Serials */}
+                    <aside className="lg:col-span-4 xl:col-span-4 lg:h-full lg:overflow-y-auto p-5 sm:p-6 space-y-5 border-b lg:border-b-0 lg:border-r border-neutral-200 bg-white">
+                      <div className="flex items-center justify-between">
+                        <h4 className="font-display text-sm font-extrabold text-[#1c1917] flex items-center gap-2">
+                          <Package className="w-4 h-4 text-[#2c2825]" />
+                          Resumen de Stock y Costos
+                        </h4>
+                        <button
+                          type="button"
+                          onClick={() => setKardexModalSection('stock')}
+                          className="text-xs font-semibold text-neutral-500 hover:text-[#1c1917] underline cursor-pointer"
+                        >
+                          Ampliar
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-3">
+                        <div className="rounded-2xl bg-[#f7f6f4] border border-neutral-200/80 p-4">
+                          <p className="text-xs font-semibold text-neutral-500">Stock Actual</p>
+                          <p className="font-mono-num text-2xl font-extrabold text-[#1c1917] mt-1">
+                            {kardexProduct.stock_actual} u.
+                          </p>
+                        </div>
+                        <div className="rounded-2xl bg-emerald-50/70 border border-emerald-200/80 p-4">
+                          <p className="text-xs font-semibold text-emerald-800">Precio Venta</p>
+                          <p className="font-mono-num text-xl font-extrabold text-emerald-800 mt-1">
+                            {formatPEN(kardexProduct.precio_venta)}
+                          </p>
+                          <p className="font-mono-num text-[11px] font-semibold text-emerald-700 mt-0.5">
+                            ≈ {formatUSD(kardexProduct.precio_venta, tipoCambio)}
+                          </p>
+                        </div>
+                        <div className="rounded-2xl bg-[#f7f6f4] border border-neutral-200/80 p-4">
+                          <p className="text-xs font-semibold text-neutral-500">Costo Promedio</p>
+                          <p className="font-mono-num text-lg font-bold text-[#1c1917] mt-1">
+                            {formatPEN(kardexProduct.costo_compra)}
+                          </p>
+                        </div>
+                        <div className="rounded-2xl bg-[#f7f6f4] border border-neutral-200/80 p-4">
+                          <p className="text-xs font-semibold text-neutral-500">Margen Estimado</p>
+                          <p className="font-mono-num text-lg font-extrabold text-[#1c1917] mt-1">
+                            {kardexProduct.costo_compra > 0
+                              ? `+${(
+                                  ((kardexProduct.precio_venta - kardexProduct.costo_compra) /
+                                    kardexProduct.costo_compra) *
+                                  100
+                                ).toFixed(1)}%`
+                              : '—'}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="rounded-2xl bg-[#f7f6f4] border border-neutral-200/80 p-4 space-y-1">
+                        <p className="text-xs font-semibold text-neutral-500">Último Proveedor / Comprobante</p>
+                        <p className="text-sm font-bold text-[#1c1917]">
+                          {kardexProduct.proveedor || 'Sin proveedor registrado'}
+                        </p>
+                        {(kardexProduct.tipo_comprobante || kardexProduct.serie_comprobante) && (
+                          <p className="text-xs font-mono-num text-neutral-600">
+                            {[kardexProduct.tipo_comprobante, kardexProduct.serie_comprobante]
+                              .filter(Boolean)
+                              .join(' · ')}
+                          </p>
+                        )}
+                      </div>
+
+                      {/* Available Serials */}
+                      <div className="rounded-2xl border border-neutral-200 bg-[#faf9f7] p-4 space-y-3">
+                        <h4 className="text-xs sm:text-sm font-bold text-[#1c1917] flex items-center gap-2">
+                          <Hash className="w-4 h-4 text-emerald-600" />
+                          Series S/N Disponibles ({kardexProduct.seriales?.length || 0})
+                        </h4>
+                        {!kardexProduct.seriales || kardexProduct.seriales.length === 0 ? (
+                          <p className="text-xs text-neutral-400">
+                            No hay números de serie registrados actualmente en stock.
+                          </p>
+                        ) : (
+                          <div className="flex flex-wrap gap-2 max-h-60 overflow-y-auto pr-1">
+                            {kardexProduct.seriales.map((sn) => (
+                              <span
+                                key={sn}
+                                className="px-3 py-1.5 rounded-xl bg-white border border-emerald-200 font-mono-num text-xs font-bold text-emerald-900 shadow-2xs"
+                              >
+                                {sn}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </aside>
+
+                    {/* Right Column: Wide Chronological Bitácora de Eventos */}
+                    <section className="lg:col-span-8 xl:col-span-8 lg:h-full lg:overflow-y-auto p-5 sm:p-7">
+                      <BitacoraEventos
+                        productos={productos}
+                        compras={compras}
+                        ventas={ventas}
+                        usuarios={usuarios}
+                        company={companySafe}
+                        logos={logosSafe}
+                        fixedProductId={kardexProduct.id}
+                        onNotify={onNotify}
+                      />
+                    </section>
+                  </div>
+                )}
+
+                {kardexModalSection === 'stock' && (
+                  <div className="h-full overflow-y-auto p-5 sm:p-8 max-w-5xl mx-auto space-y-6">
+                    <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                      <div className="rounded-2xl bg-white border border-neutral-200 p-5 shadow-2xs">
+                        <p className="text-xs font-semibold text-neutral-500">Stock Actual</p>
+                        <p className="font-mono-num text-3xl font-extrabold text-[#1c1917] mt-1.5">
+                          {kardexProduct.stock_actual} u.
+                        </p>
+                      </div>
+                      <div className="rounded-2xl bg-white border border-neutral-200 p-5 shadow-2xs">
+                        <p className="text-xs font-semibold text-neutral-500">Costo Promedio</p>
+                        <p className="font-mono-num text-2xl font-bold text-[#1c1917] mt-1.5">
+                          {formatPEN(kardexProduct.costo_compra)}
+                        </p>
+                      </div>
+                      <div className="rounded-2xl bg-emerald-50/70 border border-emerald-200 p-5 shadow-2xs">
+                        <p className="text-xs font-semibold text-emerald-800">Precio Venta</p>
+                        <p className="font-mono-num text-2xl font-extrabold text-emerald-800 mt-1.5">
+                          {formatPEN(kardexProduct.precio_venta)}
+                        </p>
+                        <p className="font-mono-num text-xs font-semibold text-emerald-700 mt-0.5">
+                          ≈ {formatUSD(kardexProduct.precio_venta, tipoCambio)} USD
+                        </p>
+                      </div>
+                      <div className="rounded-2xl bg-white border border-neutral-200 p-5 shadow-2xs">
+                        <p className="text-xs font-semibold text-neutral-500">Último Proveedor</p>
+                        <p className="text-sm sm:text-base font-bold text-[#1c1917] mt-1.5 truncate">
+                          {kardexProduct.proveedor || '—'}
+                        </p>
+                        {kardexProduct.serie_comprobante && (
+                          <p className="text-xs font-mono-num text-neutral-500 mt-0.5 truncate">
+                            {kardexProduct.serie_comprobante}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="rounded-3xl bg-white border border-neutral-200 p-6 space-y-4 shadow-2xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h4 className="font-display text-base font-extrabold text-[#1c1917] flex items-center gap-2">
+                          <Hash className="w-4 h-4 text-emerald-600" />
+                          Series S/N Disponibles en Almacén ({kardexProduct.seriales?.length || 0})
+                        </h4>
+                        <button
+                          type="button"
+                          onClick={() => setKardexModalSection('historial')}
+                          className="h-9 px-4 rounded-xl bg-[#f7f6f4] hover:bg-neutral-200/80 border border-neutral-200 text-xs font-bold text-[#1c1917] inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <History className="w-3.5 h-3.5" />
+                          Ir a Bitácora de Eventos →
+                        </button>
+                      </div>
+                      {!kardexProduct.seriales || kardexProduct.seriales.length === 0 ? (
+                        <p className="text-sm text-neutral-400 py-4">
+                          No hay números de serie registrados actualmente en stock.
+                        </p>
+                      ) : (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2.5">
+                          {kardexProduct.seriales.map((sn) => (
+                            <div
+                              key={sn}
+                              className="px-3.5 py-2.5 rounded-xl bg-emerald-50/70 border border-emerald-200 font-mono-num text-xs sm:text-sm font-bold text-emerald-900 truncate"
+                            >
+                              {sn}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {kardexModalSection === 'historial' && (
+                  <div className="h-full overflow-y-auto p-5 sm:p-8 max-w-6xl mx-auto">
+                    <BitacoraEventos
+                      productos={productos}
+                      compras={compras}
+                      ventas={ventas}
+                      usuarios={usuarios}
+                      company={companySafe}
+                      logos={logosSafe}
+                      fixedProductId={kardexProduct.id}
+                      onNotify={onNotify}
+                    />
+                  </div>
+                )}
+              </div>
+
+              {/* Quick Actions Footer */}
+              <div className="px-5 sm:px-8 py-4 border-t border-neutral-200 bg-white flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  {kardexProduct.estado !== 'anulado' && !isServiceProduct(kardexProduct) && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target = kardexProduct;
+                          setKardexProduct(null);
+                          openBarcodeModal(target);
+                        }}
+                        className="h-10 px-4 rounded-full bg-[#2c2825] hover:bg-[#1c1917] text-white text-xs font-bold inline-flex items-center gap-2 cursor-pointer transition-colors"
+                      >
+                        <Barcode className="w-4 h-4" />
+                        <span>Código de Barras / PNG</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target = kardexProduct;
+                          setKardexProduct(null);
+                          openSupplierEntryModal(target);
+                        }}
+                        className="h-10 px-4 rounded-full bg-amber-500 hover:bg-amber-400 text-[#1c1917] text-xs font-bold inline-flex items-center gap-2 cursor-pointer transition-colors"
+                      >
+                        <PackagePlus className="w-4 h-4" />
+                        <span>Ingresar Stock</span>
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = kardexProduct;
+                      setKardexProduct(null);
+                      openEditModal(target);
+                    }}
+                    className="h-10 px-4 rounded-full bg-[#f7f6f4] hover:bg-neutral-200 border border-neutral-300 text-[#1c1917] text-xs font-bold inline-flex items-center gap-2 cursor-pointer transition-colors"
+                  >
+                    <Edit3 className="w-4 h-4" />
+                    <span>Editar Ficha</span>
+                  </button>
                 </div>
                 <button
                   type="button"
                   onClick={() => setKardexProduct(null)}
-                  className="p-2 rounded-full bg-[#f7f6f4] hover:bg-neutral-200 text-neutral-600 cursor-pointer shrink-0"
+                  className="h-10 px-6 rounded-full bg-red-600 hover:bg-red-700 text-xs sm:text-sm font-bold text-white inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                  <span>Cerrar</span>
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* MODAL 4: TRACEABILITY VOID CONFIRMATION (NEVER DELETES RECORD) */}
+      {voidModalTarget &&
+        createPortal(
+          <div
+            onClick={(e) => {
+              if (e.target === e.currentTarget && !voidSubmitting) setVoidModalTarget(null);
+            }}
+            className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/55 backdrop-blur-xs"
+          >
+            <form
+              onSubmit={handleConfirmVoidModal}
+              className="w-full max-w-lg bg-white rounded-3xl shadow-2xl border border-neutral-200 overflow-hidden"
+            >
+              <div className="px-6 py-4 border-b border-neutral-200 bg-red-50/60 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-9 h-9 rounded-2xl bg-red-100 text-red-700 flex items-center justify-center shrink-0">
+                    <Ban className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="font-display text-sm sm:text-base font-extrabold text-[#1c1917] truncate">
+                      {voidModalTarget.type === 'producto'
+                        ? 'Anular Producto (Conservar Trazabilidad)'
+                        : 'Anular Ingreso de Proveedor'}
+                    </h3>
+                    <p className="text-[11px] text-neutral-600 truncate">
+                      {voidModalTarget.type === 'producto'
+                        ? `${voidModalTarget.item.cod_prod} · ${voidModalTarget.item.producto}`
+                        : `${voidModalTarget.item.proveedor || 'Proveedor'} · ${voidModalTarget.item.serie_comprobante || formatPEN(voidModalTarget.item.total)}`}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={voidSubmitting}
+                  onClick={() => setVoidModalTarget(null)}
+                  className="h-8 px-3 rounded-full bg-red-600 hover:bg-red-700 text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  Cerrar
+                </button>
+              </div>
+
+              <div className="p-6 space-y-4">
+                <div className="rounded-2xl bg-[#faf9f7] border border-neutral-200 p-3.5 text-xs text-neutral-700 leading-relaxed">
+                  <strong>No se eliminará del sistema:</strong> El registro quedará guardado con estado{' '}
+                  <strong className="text-red-700">Anulado</strong>, registrando usuario ({currentUser.nombre}), fecha/hora y motivo para auditoría y trazabilidad completa en Kardex.
+                  {voidModalTarget.type === 'compra' && (
+                    <span> Además, el stock y las series ingresadas en este comprobante se revertirán automáticamente.</span>
+                  )}
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-neutral-700 mb-1.5">
+                    Motivo de anulación *
+                  </label>
+                  <div className="flex flex-wrap gap-1.5 mb-2">
+                    {[
+                      'Error de digitación',
+                      'Devolución a proveedor',
+                      'Producto descontinuado',
+                      'Mercadería dañada / defectuosa',
+                    ].map((quick) => (
+                      <button
+                        key={quick}
+                        type="button"
+                        onClick={() => setVoidReason(quick)}
+                        className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer transition-colors ${
+                          voidReason === quick
+                            ? 'bg-[#2c2825] border-[#2c2825] text-white'
+                            : 'bg-[#f7f6f4] border-neutral-200 text-neutral-700 hover:border-neutral-400'
+                        }`}
+                      >
+                        {quick}
+                      </button>
+                    ))}
+                  </div>
+                  <textarea
+                    rows={3}
+                    required
+                    value={voidReason}
+                    onChange={(e) => setVoidReason(e.target.value)}
+                    placeholder="Escribe el motivo detallado de la anulación..."
+                    className="w-full p-3 rounded-xl border border-neutral-300 bg-[#f7f6f4] focus:bg-white text-xs text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
+                  />
+                </div>
+              </div>
+
+              <div className="px-6 py-4 border-t border-neutral-100 bg-[#faf9f7] flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={voidSubmitting}
+                  onClick={() => setVoidModalTarget(null)}
+                  className="h-9 px-4 rounded-full bg-white border border-neutral-300 hover:bg-neutral-100 text-xs font-semibold text-neutral-700 cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={voidSubmitting || !voidReason.trim()}
+                  className="h-9 px-5 rounded-full bg-red-600 hover:bg-red-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+                >
+                  {voidSubmitting ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Ban className="w-3.5 h-3.5" />
+                  )}
+                  <span>Confirmar Anulación</span>
+                </button>
+              </div>
+            </form>
+          </div>,
+          document.body
+        )}
+
+      {/* MODAL 5: BARCODE TICKET / LABEL PRINT & PNG EXPORT MODAL */}
+      {barcodeModalProduct &&
+        createPortal(
+          <div
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setBarcodeModalProduct(null);
+            }}
+            className="fixed inset-0 z-[110] flex items-center justify-center p-3 sm:p-5 bg-black/55 backdrop-blur-xs overflow-y-auto"
+          >
+            <div className="w-full max-w-3xl mx-auto my-auto bg-white rounded-3xl shadow-2xl border border-neutral-200 max-h-[calc(100dvh-2rem)] flex flex-col overflow-hidden">
+              <div className="px-6 py-4 border-b border-neutral-200 flex items-center justify-between gap-3 shrink-0">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-9 h-9 rounded-2xl bg-[#2c2825] text-white flex items-center justify-center shrink-0">
+                    <Barcode className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="font-display text-base font-extrabold text-[#1c1917] truncate">
+                      Ticket de Código de Barras
+                    </h3>
+                    <p className="text-[11px] text-neutral-500 truncate">
+                      {barcodeModalProduct.cod_prod} · {barcodeModalProduct.producto}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setBarcodeModalProduct(null)}
+                  className="h-9 px-4 rounded-full bg-red-600 hover:bg-red-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                  Cerrar
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-6 space-y-5 bg-[#faf9f7]">
+                {/* Live Printable Label Preview */}
+                <div className="flex flex-col items-center">
+                  <div className="flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 mb-2 text-[11px]">
+                    <p className="font-semibold text-neutral-600">
+                      Vista previa Code-128 · Listo para impresión
+                    </p>
+                    <span className="font-mono-num tabular-nums font-bold text-[#1c1917]">
+                      {activeBarcodeDims.widthMm} × {activeBarcodeDims.heightMm} mm ·{' '}
+                      {activeBarcodeDims.widthPx}×{activeBarcodeDims.heightPx} px (300 DPI)
+                    </span>
+                  </div>
+                  <div
+                    className={`w-full rounded-xl bg-white border border-neutral-300 shadow-xs p-3.5 text-center flex flex-col justify-between ${
+                      barcodeFormat === '80mm'
+                        ? 'max-w-[380px] min-h-[185px]'
+                        : barcodeFormat === 'a4'
+                        ? 'max-w-[360px] min-h-[165px]'
+                        : 'max-w-[340px] min-h-[155px]'
+                    }`}
+                  >
+                    <div>
+                      <div className="flex items-center justify-between gap-2 text-[10px] font-extrabold text-[#1c1917] border-b border-neutral-200 pb-1">
+                        <span className="truncate uppercase">{companySafe.nombre}</span>
+                        {barcodeShowPrice && (
+                          <span className="font-mono-num font-black shrink-0">
+                            {formatPEN(barcodeModalProduct.precio_venta)}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs font-bold text-[#1c1917] leading-tight line-clamp-2 pt-1">
+                        {barcodeModalProduct.producto}
+                      </p>
+                      <p className="text-[10px] text-neutral-500 truncate">
+                        {[barcodeModalProduct.marca, barcodeModalProduct.categoria]
+                          .filter(Boolean)
+                          .join(' · ')}
+                        {barcodeMode === 'serials'
+                          ? ` · SKU ${barcodeModalProduct.cod_prod}`
+                          : barcodeModalProduct.modelo
+                          ? ` · Serie ${barcodeModalProduct.modelo}`
+                          : ''}
+                      </p>
+                    </div>
+                    <div className="pt-1 flex justify-center items-center flex-1">
+                      {firstBarcodePreviewUrl ? (
+                        <img
+                          src={firstBarcodePreviewUrl}
+                          alt={barcodePreviewTickets[0]?.code || barcodeModalProduct.cod_prod}
+                          className="max-h-20 w-auto object-contain"
+                        />
+                      ) : (
+                        <p className="font-mono-num text-sm font-bold py-3">
+                          {barcodeModalProduct.cod_prod}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Configuration Controls */}
+                <div className="rounded-2xl bg-white border border-neutral-200 p-4 space-y-4">
+                  {/* What to encode: SKU vs Serials */}
+                  <div className="space-y-2">
+                    <p className="text-xs font-bold text-[#1c1917]">Código a generar</p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setBarcodeMode('sku')}
+                        className={`p-3 rounded-xl border text-left transition-colors cursor-pointer ${
+                          barcodeMode === 'sku'
+                            ? 'bg-[#2c2825] border-[#2c2825] text-white'
+                            : 'bg-[#f7f6f4] border-neutral-200 text-[#1c1917] hover:border-neutral-400'
+                        }`}
+                      >
+                        <p className="text-xs font-bold">Código SKU del Producto</p>
+                        <p
+                          className={`font-mono-num text-[11px] mt-0.5 ${
+                            barcodeMode === 'sku' ? 'text-neutral-300' : 'text-neutral-500'
+                          }`}
+                        >
+                          {barcodeModalProduct.cod_prod} (varias copias)
+                        </p>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={!barcodeModalProduct.seriales?.length}
+                        onClick={() => setBarcodeMode('serials')}
+                        className={`p-3 rounded-xl border text-left transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                          barcodeMode === 'serials'
+                            ? 'bg-[#2c2825] border-[#2c2825] text-white'
+                            : 'bg-[#f7f6f4] border-neutral-200 text-[#1c1917] hover:border-neutral-400'
+                        }`}
+                      >
+                        <p className="text-xs font-bold">Etiquetas por Serie (S/N)</p>
+                        <p
+                          className={`font-mono-num text-[11px] mt-0.5 ${
+                            barcodeMode === 'serials' ? 'text-neutral-300' : 'text-neutral-500'
+                          }`}
+                        >
+                          {barcodeModalProduct.seriales?.length || 0} serie(s) registradas
+                        </p>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Copies (SKU) OR Serial Selector */}
+                  {barcodeMode === 'sku' ? (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                      <div>
+                        <label className="block text-xs font-semibold text-neutral-600 mb-1">
+                          Cantidad de etiquetas a imprimir (1–50)
+                        </label>
+                        <input
+                          type="number"
+                          min="1"
+                          max="50"
+                          value={barcodeCopies}
+                          onChange={(e) => setBarcodeCopies(e.target.value)}
+                          className="w-full h-10 px-3 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white font-mono-num text-sm font-bold text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
+                        />
+                      </div>
+                      <label className="h-10 px-3.5 rounded-xl bg-[#f7f6f4] border border-neutral-200 flex items-center gap-2 text-xs font-semibold text-[#1c1917] cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={barcodeShowPrice}
+                          onChange={(e) => setBarcodeShowPrice(e.target.checked)}
+                          className="w-4 h-4 accent-[#2c2825]"
+                        />
+                        <span>Mostrar Precio Venta ({formatPEN(barcodeModalProduct.precio_venta)})</span>
+                      </label>
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-neutral-600">
+                          Selecciona las series ({barcodeSelectedSerials.length}/
+                          {barcodeModalProduct.seriales?.length || 0})
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setBarcodeSelectedSerials([...(barcodeModalProduct.seriales || [])])
+                            }
+                            className="text-[11px] font-semibold text-[#1c1917] underline cursor-pointer"
+                          >
+                            Todas
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setBarcodeSelectedSerials([])}
+                            className="text-[11px] font-semibold text-neutral-500 underline cursor-pointer"
+                          >
+                            Ninguna
+                          </button>
+                        </div>
+                      </div>
+                      <div className="max-h-32 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-1.5 p-2 rounded-xl bg-[#f7f6f4] border border-neutral-200">
+                        {(barcodeModalProduct.seriales || []).map((sn) => {
+                          const checked = barcodeSelectedSerials.includes(sn);
+                          return (
+                            <label
+                              key={sn}
+                              className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-white border border-neutral-200 text-xs font-mono-num font-semibold text-[#1c1917] cursor-pointer"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() =>
+                                  setBarcodeSelectedSerials((prev) =>
+                                    prev.includes(sn)
+                                      ? prev.filter((x) => x !== sn)
+                                      : [...prev, sn]
+                                  )
+                                }
+                                className="w-3.5 h-3.5 accent-[#2c2825]"
+                              />
+                              <span className="truncate">{sn}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                      <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#1c1917] cursor-pointer select-none pt-1">
+                        <input
+                          type="checkbox"
+                          checked={barcodeShowPrice}
+                          onChange={(e) => setBarcodeShowPrice(e.target.checked)}
+                          className="w-4 h-4 accent-[#2c2825]"
+                        />
+                        <span>Incluir Precio Venta ({formatPEN(barcodeModalProduct.precio_venta)})</span>
+                      </label>
+                    </div>
+                  )}
+
+                  {/* Label Dimensions / Format Selector */}
+                  <div className="space-y-2">
+                    <p className="text-xs font-bold text-[#1c1917]">
+                      Dimensiones de etiqueta / formato (Impresión y PNG)
+                    </p>
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                      {(
+                        [
+                          { id: '50x25', title: '50 × 25 mm', desc: 'Térmica estándar' },
+                          { id: '60x30', title: '60 × 30 mm', desc: 'Térmica mediana' },
+                          { id: '80mm', title: '80 × 45 mm', desc: 'Rollo térmico POS' },
+                          { id: 'a4', title: 'Hoja A4', desc: 'Grilla 3 columnas' },
+                          { id: 'custom', title: 'Personalizado', desc: 'Ancho × Alto mm' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setBarcodeFormat(opt.id)}
+                          className={`p-2.5 rounded-xl border text-left transition-colors cursor-pointer ${
+                            barcodeFormat === opt.id
+                              ? 'bg-[#2c2825] border-[#2c2825] text-white'
+                              : 'bg-[#f7f6f4] border-neutral-200 text-[#1c1917] hover:border-neutral-400'
+                          }`}
+                        >
+                          <p className="text-xs font-bold leading-tight">{opt.title}</p>
+                          <p
+                            className={`text-[10px] mt-0.5 ${
+                              barcodeFormat === opt.id ? 'text-neutral-300' : 'text-neutral-500'
+                            }`}
+                          >
+                            {opt.desc}
+                          </p>
+                        </button>
+                      ))}
+                    </div>
+
+                    {barcodeFormat === 'custom' && (
+                      <div className="rounded-xl bg-[#f7f6f4] border border-neutral-200 p-3 space-y-2.5">
+                        <div className="grid grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-[11px] font-semibold text-neutral-600 mb-1">
+                              Ancho (mm) · 25–210
+                            </label>
+                            <input
+                              type="number"
+                              min="25"
+                              max="210"
+                              step="1"
+                              value={barcodeCustomWidthMm}
+                              onChange={(e) => setBarcodeCustomWidthMm(e.target.value)}
+                              className="w-full h-9 px-3 rounded-xl border border-neutral-200 bg-white font-mono-num text-xs font-bold text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-semibold text-neutral-600 mb-1">
+                              Alto (mm) · 15–297
+                            </label>
+                            <input
+                              type="number"
+                              min="15"
+                              max="297"
+                              step="1"
+                              value={barcodeCustomHeightMm}
+                              onChange={(e) => setBarcodeCustomHeightMm(e.target.value)}
+                              className="w-full h-9 px-3 rounded-xl border border-neutral-200 bg-white font-mono-num text-xs font-bold text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
+                            />
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[10px] font-semibold text-neutral-500 mr-1">
+                            Medidas rápidas:
+                          </span>
+                          {[
+                            { w: '40', h: '20' },
+                            { w: '50', h: '30' },
+                            { w: '70', h: '35' },
+                            { w: '100', h: '50' },
+                          ].map((preset) => (
+                            <button
+                              key={`${preset.w}x${preset.h}`}
+                              type="button"
+                              onClick={() => {
+                                setBarcodeCustomWidthMm(preset.w);
+                                setBarcodeCustomHeightMm(preset.h);
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-white hover:bg-[#2c2825] hover:text-white border border-neutral-200 text-[10px] font-mono-num font-bold text-[#1c1917] cursor-pointer transition-colors"
+                            >
+                              {preset.w}×{preset.h} mm
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="px-6 py-4 border-t border-neutral-200 bg-white flex flex-wrap items-center justify-between gap-2 shrink-0">
+                <p className="text-xs text-neutral-500 font-mono-num tabular-nums">
+                  <strong className="text-[#1c1917]">{barcodePreviewTickets.length}</strong>{' '}
+                  {barcodePreviewTickets.length === 1 ? 'etiqueta' : 'etiquetas'} ·{' '}
+                  <strong className="text-[#1c1917]">
+                    {activeBarcodeDims.widthMm}×{activeBarcodeDims.heightMm} mm
+                  </strong>{' '}
+                  · 300 DPI listo para imprimir
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setBarcodeModalProduct(null)}
+                    className="h-10 px-4 rounded-xl bg-neutral-100 hover:bg-neutral-200 text-neutral-700 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                  >
+                    <X className="w-4 h-4" />
+                    Cerrar
+                  </button>
+                  <button
+                    type="button"
+                    disabled={barcodePreviewTickets.length === 0}
+                    onClick={() => {
+                      const res = exportBarcodeTicketsToPng(
+                        barcodePreviewTickets,
+                        companySafe,
+                        barcodeFormat,
+                        activeBarcodeCustomDims
+                      );
+                      if (res) {
+                        onNotify({
+                          type: 'success',
+                          title: 'PNG listo para imprimir descargado',
+                          message: `${res.widthMm}×${res.heightMm} mm (${res.widthPx}×${res.heightPx} px · 300 DPI con escala física real y guías de corte).`,
+                        });
+                      }
+                    }}
+                    title={`Descargar imagen PNG en formato de impresión exacto (${activeBarcodeDims.widthMm}×${activeBarcodeDims.heightMm} mm · 300 DPI)`}
+                    className="h-10 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-2 cursor-pointer disabled:opacity-45 transition-colors whitespace-nowrap"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>Descargar PNG Imprimible ({activeBarcodeDims.widthMm}×{activeBarcodeDims.heightMm} mm)</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={barcodePreviewTickets.length === 0}
+                    onClick={() => {
+                      try {
+                        printBarcodeTickets(
+                          barcodePreviewTickets,
+                          companySafe,
+                          barcodeFormat,
+                          activeBarcodeCustomDims
+                        );
+                      } catch (err) {
+                        onNotify({
+                          type: 'error',
+                          title: 'No se pudo imprimir etiquetas',
+                          message:
+                            err instanceof Error
+                              ? err.message
+                              : 'Error al abrir el diálogo de impresión.',
+                        });
+                      }
+                    }}
+                    className="h-10 px-5 rounded-xl bg-[#2c2825] hover:bg-[#1c1917] text-white text-xs font-bold inline-flex items-center gap-2 cursor-pointer disabled:opacity-45 transition-colors whitespace-nowrap"
+                  >
+                    <Printer className="w-4 h-4" />
+                    <span>Imprimir / Elegir Impresora</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* MODAL: CREAR / EDITAR MOVIMIENTO MANUAL DE KARDEX */}
+      {movModalOpen &&
+        createPortal(
+          <div
+            onClick={(e) => {
+              if (e.target === e.currentTarget && !savingMovement) {
+                setMovModalOpen(false);
+                setEditingMovement(null);
+              }
+            }}
+            className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/55 backdrop-blur-xs overflow-y-auto"
+          >
+            <div className="w-full max-w-lg mx-auto my-auto bg-white rounded-3xl shadow-2xl border border-neutral-200 overflow-hidden">
+              <div className="px-6 py-4 border-b border-neutral-200 bg-[#faf9f7] flex items-center justify-between gap-3">
+                <div>
+                  <h3 className="font-display text-base font-bold text-[#1c1917]">
+                    {editingMovement ? 'Editar Movimiento Kardex' : 'Nuevo Movimiento de Kardex'}
+                  </h3>
+                  <p className="text-xs text-neutral-500">
+                    Recalcula el stock actual atómicamente en Supabase y sincroniza en vivo
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={savingMovement}
+                  onClick={() => {
+                    setMovModalOpen(false);
+                    setEditingMovement(null);
+                  }}
+                  className="w-8 h-8 rounded-full hover:bg-neutral-200/70 text-neutral-500 flex items-center justify-center cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
 
-              <div className="flex-1 min-h-0 overflow-y-auto p-6 space-y-5">
-                {/* Summary Strip */}
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                  <div className="rounded-2xl bg-[#f7f6f4] p-3">
-                    <p className="text-[10px] text-neutral-500">Stock Actual</p>
-                    <p className="font-mono-num text-lg font-extrabold text-[#1c1917]">
-                      {kardexProduct.stock_actual} u.
-                    </p>
-                  </div>
-                  <div className="rounded-2xl bg-[#f7f6f4] p-3">
-                    <p className="text-[10px] text-neutral-500">Costo Promedio</p>
-                    <p className="font-mono-num text-sm font-bold text-[#1c1917]">
-                      {formatPEN(kardexProduct.costo_compra)}
-                    </p>
-                  </div>
-                  <div className="rounded-2xl bg-[#f7f6f4] p-3">
-                    <p className="text-[10px] text-neutral-500">Precio Venta</p>
-                    <p className="font-mono-num text-sm font-extrabold text-emerald-700">
-                      {formatPEN(kardexProduct.precio_venta)}
-                    </p>
-                  </div>
-                  <div className="rounded-2xl bg-[#f7f6f4] p-3">
-                    <p className="text-[10px] text-neutral-500">Último Proveedor</p>
-                    <p className="text-xs font-bold text-[#1c1917] truncate">
-                      {kardexProduct.proveedor || '—'}
-                    </p>
-                    {kardexProduct.serie_comprobante && (
-                      <p className="text-[10px] font-mono-num text-neutral-500 truncate">
-                        {kardexProduct.serie_comprobante}
-                      </p>
-                    )}
-                  </div>
-                </div>
-
-                {/* Available Serials */}
-                <div className="rounded-2xl border border-neutral-200 p-4 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <h4 className="text-xs font-bold text-[#1c1917] flex items-center gap-1.5">
-                      <Hash className="w-3.5 h-3.5 text-emerald-600" />
-                      Series S/N Disponibles en Almacén ({kardexProduct.seriales?.length || 0})
-                    </h4>
-                  </div>
-                  {!kardexProduct.seriales || kardexProduct.seriales.length === 0 ? (
-                    <p className="text-xs text-neutral-400">
-                      No hay números de serie registrados actualmente en stock.
-                    </p>
-                  ) : (
-                    <div className="flex flex-wrap gap-1.5">
-                      {kardexProduct.seriales.map((sn) => (
-                        <span
-                          key={sn}
-                          className="px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 font-mono-num text-[11px] font-bold text-emerald-800"
-                        >
-                          {sn}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                {/* Movements Timeline */}
-                <div className="space-y-2">
-                  <h4 className="text-xs font-bold text-[#1c1917] flex items-center gap-1.5">
-                    <FileSpreadsheet className="w-3.5 h-3.5 text-neutral-600" />
-                    Historial de Movimientos ({kardexMovements.length})
-                  </h4>
-                  {kardexMovements.length === 0 ? (
-                    <p className="text-xs text-neutral-400 py-4 text-center bg-[#f7f6f4] rounded-2xl">
-                      Sin movimientos de compras ni ventas registrados para este SKU.
-                    </p>
-                  ) : (
-                    <div className="space-y-2">
-                      {kardexMovements.map((m) => {
-                        const isEntry = m.tipo === 'ENTRADA (PROVEEDOR)';
-                        const isVoid = m.estado === 'anulada';
-                        return (
-                          <div
-                            key={m.id}
-                            className={`rounded-2xl border px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs ${
-                              isVoid
-                                ? 'bg-neutral-50 border-neutral-200 opacity-55'
-                                : 'bg-white border-neutral-200/80'
-                            }`}
-                          >
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-2">
-                                <span
-                                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                                    isEntry
-                                      ? 'bg-emerald-50 text-emerald-700'
-                                      : 'bg-amber-50 text-amber-800'
-                                  }`}
-                                >
-                                  {m.tipo}
-                                </span>
-                                <span className="font-semibold text-[#1c1917] truncate">
-                                  {m.entidad}
-                                </span>
-                                {m.comprobante && (
-                                  <span className="font-mono-num text-[10px] text-neutral-500">
-                                    · {m.comprobante}
-                                  </span>
-                                )}
-                                {isVoid && (
-                                  <span className="text-[10px] font-bold text-red-600">ANULADA</span>
-                                )}
-                              </div>
-                              <p className="text-[10px] text-neutral-400 mt-1 font-mono-num">
-                                {formatDateTime(m.fecha)}
-                                {m.seriales && m.seriales.length > 0
-                                  ? ` · S/N: ${m.seriales.join(', ')}`
-                                  : ''}
-                              </p>
-                            </div>
-                            <div className="text-right font-mono-num">
-                              <p
-                                className={`font-bold ${
-                                  isEntry ? 'text-emerald-700' : 'text-[#1c1917]'
-                                }`}
-                              >
-                                {isEntry ? '+' : '-'}
-                                {m.cantidad} u.
-                              </p>
-                              <p className="text-[10px] text-neutral-500">
-                                {formatPEN(m.unitario)} c/u
-                              </p>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              {/* Quick Actions Footer */}
-              <div className="px-6 py-3.5 border-t border-neutral-100 bg-[#faf9f7] flex flex-wrap items-center justify-between gap-2 shrink-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  {kardexProduct.estado !== 'anulado' && onSellInPos && (
-                    <button
-                      type="button"
-                      disabled={Number(kardexProduct.stock_actual) <= 0}
-                      onClick={() => {
-                        const target = kardexProduct;
-                        setKardexProduct(null);
-                        onSellInPos(target);
-                      }}
-                      className="h-9 px-4 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
-                    >
-                      <ShoppingCart className="w-3.5 h-3.5" />
-                      Vender
-                    </button>
-                  )}
-                  {kardexProduct.estado !== 'anulado' && onQuoteProduct && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const target = kardexProduct;
-                        setKardexProduct(null);
-                        onQuoteProduct(target);
-                      }}
-                      className="h-9 px-4 rounded-full bg-white border border-neutral-200 hover:bg-neutral-100 text-[#1c1917] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <FileText className="w-3.5 h-3.5" />
-                      Cotizar
-                    </button>
-                  )}
-                  {kardexProduct.estado !== 'anulado' && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const target = kardexProduct;
-                        setKardexProduct(null);
-                        openSupplierEntryModal(target);
-                      }}
-                      className="h-9 px-4 rounded-full bg-amber-500 hover:bg-amber-400 text-[#1c1917] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <PackagePlus className="w-3.5 h-3.5" />
-                      Ingresar Stock
-                    </button>
-                  )}
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setKardexProduct(null)}
-                  className="h-9 px-4 rounded-full bg-neutral-200 hover:bg-neutral-300 text-xs font-semibold text-[#1c1917] cursor-pointer"
-                >
-                  Cerrar
-                </button>
-              </div>
-            </div>
-          </div>,
-          document.body
-        )}
-
-      {/* MODAL 4: SALE RECEIPT / COMPROBANTE PREVIEW (ENLARGED, CLASSIC NEUTRAL, NATIVE PRINTER DIALOG) */}
-      {receiptSale &&
-        createPortal(
-          <div
-            onClick={(e) => {
-              if (e.target === e.currentTarget) setReceiptSale(null);
-            }}
-            className="fixed inset-0 z-[100] flex items-center justify-center p-4 sm:p-6 bg-black/55 backdrop-blur-xs overflow-y-auto"
-          >
-            <div className="w-full max-w-2xl mx-auto my-auto bg-white rounded-3xl shadow-2xl border border-neutral-200 max-h-[calc(100dvh-2.5rem)] flex flex-col overflow-hidden">
-              <div className="px-6 py-4 border-b border-neutral-200 bg-[#faf9f7] flex flex-wrap items-center justify-between gap-3 shrink-0">
+              <form onSubmit={handleSaveMovement} className="p-6 space-y-4">
                 <div>
-                  <h3 className="font-display text-base font-bold text-[#1c1917]">
-                    Comprobante de Venta
-                  </h3>
-                  <p className="text-xs text-neutral-500 font-mono-num">
-                    N° V-{receiptSale.id.slice(0, 8).toUpperCase()} · {formatDateTime(receiptSale.fecha)}
-                  </p>
+                  <label className="block text-xs font-semibold text-neutral-700 mb-1">
+                    Producto *
+                  </label>
+                  <select
+                    required
+                    disabled={Boolean(editingMovement)}
+                    value={movProductId}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      setMovProductId(nextId);
+                      const found = physicalProductsForMov.find((p) => p.id === nextId);
+                      if (found) setMovCostoUnitario(String(Number(found.costo_compra) || 0));
+                    }}
+                    className="w-full h-10 px-3 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white text-xs font-semibold text-[#1c1917] focus:outline-none focus:border-[#2c2825] disabled:opacity-65"
+                  >
+                    <option value="">Seleccionar producto...</option>
+                    {physicalProductsForMov.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.cod_prod} · {p.producto} (Stock: {p.stock_actual})
+                      </option>
+                    ))}
+                  </select>
                 </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => printSaleReceipt(receiptSale, company, logos, tipoCambio)}
-                    className="h-10 px-4 rounded-full bg-[#18181b] hover:bg-neutral-800 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-2 cursor-pointer transition-colors"
-                  >
-                    <Printer className="w-4 h-4" />
-                    <span>Imprimir</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => exportSaleToPdf(receiptSale, company, logos, tipoCambio)}
-                    className="h-10 px-4 rounded-full bg-white hover:bg-neutral-100 border border-neutral-300 text-[#18181b] text-xs sm:text-sm font-semibold inline-flex items-center gap-2 cursor-pointer transition-colors"
-                  >
-                    <FileText className="w-4 h-4" />
-                    <span>Descargar PDF</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setReceiptSale(null)}
-                    aria-label="Cerrar comprobante"
-                    className="w-9 h-9 rounded-full hover:bg-neutral-200/70 text-neutral-600 inline-flex items-center justify-center cursor-pointer transition-colors"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
 
-              <div className="flex-1 min-h-0 overflow-y-auto p-6 bg-white">
-                <div
-                  id="printable-document"
-                  className="bg-white border border-neutral-300 rounded-2xl p-6 text-[#18181b] space-y-5 text-xs sm:text-sm"
-                >
-                  {/* Classic Commercial Header */}
-                  <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 pb-4 border-b-2 border-[#18181b]">
-                    <div className="min-w-0 space-y-1">
-                      {logos.horizontalLight && (
-                        <img
-                          src={logos.horizontalLight}
-                          alt={company.nombre}
-                          referrerPolicy="no-referrer"
-                          className="h-10 max-w-[190px] object-contain mb-1.5"
-                        />
-                      )}
-                      <p className="font-display font-extrabold text-base sm:text-lg text-[#09090b] uppercase leading-tight">
-                        {company.nombre}
-                      </p>
-                      <p className="text-xs text-neutral-600">{company.direccion}</p>
-                      {company.telefono && (
-                        <p className="text-xs text-neutral-600">Tel / WhatsApp: {company.telefono}</p>
-                      )}
-                    </div>
-
-                    <div className="sm:w-56 shrink-0 border-2 border-[#18181b] rounded-xl text-center overflow-hidden">
-                      <p className="py-1.5 px-3 text-xs font-bold text-[#18181b] border-b border-neutral-300">
-                        R.U.C. {company.ruc}
-                      </p>
-                      <p className="py-1.5 px-3 bg-neutral-100 text-xs font-extrabold tracking-wide text-[#09090b] border-b border-neutral-300">
-                        COMPROBANTE DE VENTA
-                      </p>
-                      <p className="pt-2 pb-0.5 px-3 font-mono-num font-extrabold text-base text-[#09090b]">
-                        V-{receiptSale.id.slice(0, 8).toUpperCase()}
-                      </p>
-                      <p className="pb-2 px-3 text-[11px] text-neutral-500">
-                        {formatDateTime(receiptSale.fecha)}
-                      </p>
-                    </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-neutral-700 mb-1">
+                      Tipo *
+                    </label>
+                    <select
+                      value={movTipo}
+                      onChange={(e) => setMovTipo(e.target.value as KardexMovementType)}
+                      className="w-full h-10 px-3 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white text-xs font-bold text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
+                    >
+                      <option value="ENTRADA">ENTRADA (+)</option>
+                      <option value="SALIDA">SALIDA (-)</option>
+                      <option value="AJUSTE">AJUSTE (+/-)</option>
+                    </select>
                   </div>
-
-                  {/* Client & Payment Details */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 rounded-xl bg-neutral-50 border border-neutral-200 p-4 text-xs sm:text-[13px]">
-                    <div className="space-y-1">
-                      <p className="text-[11px] font-bold uppercase tracking-wide text-neutral-500">
-                        Datos del Cliente
-                      </p>
-                      <p className="font-bold text-[#09090b] text-sm">
-                        {receiptSale.cliente_nombre || 'CLIENTE VARIOS'}
-                      </p>
-                      <p className="text-neutral-700">
-                        <span className="text-neutral-500">
-                          {receiptSale.cliente_tipo_doc ||
-                            (receiptSale.cliente_dni?.length === 11 ? 'RUC' : 'DNI')}
-                          :{' '}
-                        </span>
-                        <span className="font-mono-num font-semibold text-[#18181b]">
-                          {receiptSale.cliente_dni || '00000000'}
-                        </span>
-                      </p>
-                      {receiptSale.cliente_direccion && (
-                        <p className="text-neutral-700">
-                          <span className="text-neutral-500">Dirección: </span>
-                          {receiptSale.cliente_direccion}
-                        </p>
-                      )}
-                    </div>
-
-                    <div className="space-y-1 sm:border-l sm:border-neutral-200 sm:pl-4">
-                      <p className="text-[11px] font-bold uppercase tracking-wide text-neutral-500">
-                        Detalle de Operación
-                      </p>
-                      <p className="text-neutral-700">
-                        <span className="text-neutral-500">Forma de Pago: </span>
-                        <strong className="text-[#09090b]">
-                          {receiptSale.metodo_pago || 'Efectivo'}
-                        </strong>
-                      </p>
-                      {receiptSale.codigo_transaccion && (
-                        <p className="text-neutral-700">
-                          <span className="text-neutral-500">N° Operación: </span>
-                          <strong className="font-mono-num text-[#09090b]">
-                            {receiptSale.codigo_transaccion}
-                          </strong>
-                        </p>
-                      )}
-                      <p className="text-neutral-700">
-                        <span className="text-neutral-500">Moneda / T.C.: </span>
-                        <span className="font-mono-num font-medium text-[#18181b]">
-                          PEN · S/ {(receiptSale.tipo_cambio || tipoCambio).toFixed(3)}
-                        </span>
-                      </p>
-                    </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-neutral-700 mb-1">
+                      Cantidad *
+                    </label>
+                    <input
+                      type="number"
+                      required
+                      step="1"
+                      min={movTipo === 'AJUSTE' ? undefined : 1}
+                      value={movCantidad}
+                      onChange={(e) => setMovCantidad(e.target.value)}
+                      className="w-full h-10 px-3 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white font-mono-num text-xs font-bold text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
+                    />
                   </div>
-
-                  {receiptSale.comentarios && (
-                    <div className="rounded-xl bg-neutral-50 border border-neutral-200 border-l-4 border-l-neutral-700 px-4 py-2.5 text-xs text-neutral-800">
-                      <strong>Observaciones / Glosa:</strong> {receiptSale.comentarios}
-                    </div>
-                  )}
-
-                  {/* Itemized Products Table */}
-                  <div className="overflow-x-auto">
-                    <table className="w-full border-collapse text-xs sm:text-[13px]">
-                      <thead>
-                        <tr className="bg-neutral-100 border-y-2 border-[#18181b] text-[#18181b] text-[11px] uppercase tracking-wide">
-                          <th className="py-2.5 px-2 text-center w-12">Cant.</th>
-                          <th className="py-2.5 px-2 text-left">Descripción / Código / S/N</th>
-                          <th className="py-2.5 px-2 text-right whitespace-nowrap">P. Unit.</th>
-                          <th className="py-2.5 px-2 text-right whitespace-nowrap">Importe</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-neutral-200">
-                        {(receiptSale.items || []).map((it, idx) => (
-                          <tr
-                            key={`${it.cod_prod}-${idx}`}
-                            className={idx % 2 === 1 ? 'bg-neutral-50/70' : ''}
-                          >
-                            <td className="py-2.5 px-2 text-center align-top font-mono-num font-bold text-[#09090b]">
-                              {it.cantidad}
-                            </td>
-                            <td className="py-2.5 px-2 align-top">
-                              <p className="font-bold text-[#09090b] leading-snug">{it.producto}</p>
-                              <p className="text-[11px] text-neutral-500 font-mono-num mt-0.5">
-                                Cód: {it.cod_prod}
-                                {it.marca ? ` · ${it.marca}` : ''}
-                                {it.modelo ? ` · ${it.modelo}` : ''}
-                              </p>
-                              {it.seriales_vendidos && it.seriales_vendidos.length > 0 && (
-                                <p className="text-[11px] font-mono-num font-bold text-neutral-800 mt-0.5">
-                                  S/N: {it.seriales_vendidos.join(', ')}
-                                </p>
-                              )}
-                            </td>
-                            <td className="py-2.5 px-2 text-right align-top font-mono-num text-neutral-700 whitespace-nowrap">
-                              {formatPEN(it.precio_unitario)}
-                            </td>
-                            <td className="py-2.5 px-2 text-right align-top font-mono-num font-bold text-[#09090b] whitespace-nowrap">
-                              {formatPEN(it.cantidad * it.precio_unitario)}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-
-                  {/* Classic Totals Box (Zero Green) */}
-                  <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pt-3 border-t border-neutral-300">
-                    <p className="text-[11px] text-neutral-500 max-w-xs leading-relaxed">
-                      Conserve este comprobante y los números de serie (S/N) para hacer válida la garantía oficial.
-                    </p>
-                    <div className="sm:w-72 rounded-xl border-2 border-[#18181b] p-3.5 space-y-1.5 bg-white">
-                      <div className="flex items-center justify-between text-xs text-neutral-600">
-                        <span>Op. Gravada (Sin IGV)</span>
-                        <span className="font-mono-num font-semibold text-[#18181b]">
-                          {formatPEN(receiptSale.total / 1.18)}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between text-xs text-neutral-600">
-                        <span>IGV (18%)</span>
-                        <span className="font-mono-num font-semibold text-[#18181b]">
-                          {formatPEN(receiptSale.total - receiptSale.total / 1.18)}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between rounded-lg bg-neutral-100 border border-[#18181b] px-3 py-2 mt-1">
-                        <span className="text-xs font-extrabold text-[#09090b]">TOTAL A PAGAR</span>
-                        <span className="font-mono-num text-lg font-extrabold text-[#09090b]">
-                          {formatPEN(receiptSale.total)}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between text-xs text-neutral-600 pt-0.5">
-                        <span>
-                          Ref. USD (TC {(receiptSale.tipo_cambio || tipoCambio).toFixed(3)})
-                        </span>
-                        <span className="font-mono-num font-bold text-[#18181b]">
-                          {formatUSD(receiptSale.total, receiptSale.tipo_cambio || tipoCambio)}
-                        </span>
-                      </div>
-                    </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-neutral-700 mb-1">
+                      Costo Unit. (S/)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      value={movCostoUnitario}
+                      onChange={(e) => setMovCostoUnitario(e.target.value)}
+                      className="w-full h-10 px-3 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white font-mono-num text-xs font-semibold text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
+                    />
                   </div>
                 </div>
-              </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-neutral-700 mb-1">
+                    Motivo del movimiento *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={movMotivo}
+                    onChange={(e) => setMovMotivo(e.target.value)}
+                    placeholder="Ej. Reposición directa, devolución, inventario físico..."
+                    className="w-full h-10 px-3.5 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white text-xs text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-neutral-700 mb-1">
+                    Referencia / Documento (opcional)
+                  </label>
+                  <input
+                    type="text"
+                    value={movReferencia}
+                    onChange={(e) => setMovReferencia(e.target.value)}
+                    placeholder="Ej. Guía GR-001, Acta de Inventario..."
+                    className="w-full h-10 px-3.5 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white text-xs text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
+                  />
+                </div>
+
+                {!editingMovement && (
+                  <div>
+                    <label className="block text-xs font-semibold text-neutral-700 mb-1">
+                      Números de Serie S/N (opcional, uno por línea)
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={movSerialesTexto}
+                      onChange={(e) => setMovSerialesTexto(e.target.value)}
+                      placeholder="SN-001&#10;SN-002"
+                      className="w-full px-3.5 py-2 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white font-mono-num text-xs text-[#1c1917] focus:outline-none focus:border-[#2c2825] resize-none"
+                    />
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-2 pt-2 border-t border-neutral-100">
+                  <button
+                    type="button"
+                    disabled={savingMovement}
+                    onClick={() => {
+                      setMovModalOpen(false);
+                      setEditingMovement(null);
+                    }}
+                    className="h-10 px-4 rounded-xl bg-neutral-100 hover:bg-neutral-200 text-neutral-700 text-xs font-semibold cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingMovement}
+                    className="h-10 px-5 rounded-xl bg-[#2c2825] hover:bg-[#1c1917] text-white text-xs font-bold inline-flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                  >
+                    {savingMovement ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Check className="w-4 h-4" />
+                    )}
+                    <span>{editingMovement ? 'Guardar Cambios' : 'Registrar Movimiento'}</span>
+                  </button>
+                </div>
+              </form>
             </div>
           </div>,
           document.body
         )}
-    </div>
+      </div>
   );
 };
