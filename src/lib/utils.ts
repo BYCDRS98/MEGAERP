@@ -451,6 +451,47 @@ export function parseSerialNumbers(raw: string): string[] {
 }
 
 /**
+ * Safely extracts a readable string message from any unknown error, JSON payload, or nested object.
+ * Guarantees "[object Object]" is never surfaced to the user interface.
+ */
+export function extractErrorMessage(input: unknown, fallback = 'Error inesperado.'): string {
+  if (input === null || input === undefined) return fallback;
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    return trimmed && trimmed !== '[object Object]' ? trimmed : fallback;
+  }
+  if (input instanceof Error) {
+    const msg = (input.message || '').trim();
+    if (msg && msg !== '[object Object]') return msg;
+    return fallback;
+  }
+  if (Array.isArray(input)) {
+    const parts = input
+      .map((item) => extractErrorMessage(item, ''))
+      .filter(Boolean);
+    return parts.length > 0 ? parts.join(' · ') : fallback;
+  }
+  if (typeof input === 'object') {
+    const obj = input as Record<string, unknown>;
+    for (const key of ['message', 'error', 'msg', 'detail', 'details', 'description', 'statusText']) {
+      if (key in obj && obj[key] !== undefined && obj[key] !== null) {
+        const extracted = extractErrorMessage(obj[key], '');
+        if (extracted) return extracted;
+      }
+    }
+    try {
+      const serialized = JSON.stringify(obj);
+      if (serialized && serialized !== '{}' && serialized !== '[]') {
+        return serialized.length > 220 ? `${serialized.slice(0, 217)}...` : serialized;
+      }
+    } catch {
+      // Ignore circular references
+    }
+  }
+  return fallback;
+}
+
+/**
  * Safe fetch wrapper that always aborts with an explicit, human-readable Error
  * (prevents opaque "signal is aborted without reason" browser messages).
  */
@@ -472,13 +513,14 @@ async function fetchWithSafeTimeout(
     if (controller.signal.aborted) {
       throw new Error('Tiempo de espera agotado al conectar con el servicio. Intenta nuevamente.');
     }
-    if (err instanceof Error) {
-      if (err.name === 'AbortError' || err.message.toLowerCase().includes('aborted')) {
-        throw new Error('La solicitud tardó demasiado y fue cancelada. Intenta nuevamente.');
-      }
-      throw err;
+    const msg = extractErrorMessage(err, 'Error de red al conectar con el servicio.');
+    if (
+      (err instanceof Error && err.name === 'AbortError') ||
+      msg.toLowerCase().includes('aborted')
+    ) {
+      throw new Error('La solicitud tardó demasiado y fue cancelada. Intenta nuevamente.');
     }
-    throw new Error('Error de red al conectar con el servicio.');
+    throw new Error(msg);
   } finally {
     clearTimeout(timer);
   }
@@ -510,17 +552,21 @@ export async function fetchWithCorsFallback(
     9000
   );
 
+  const json = (await directRes.json().catch(() => null)) as Record<string, unknown> | null;
+
   if (directRes.status === 401 || directRes.status === 403) {
-    throw new Error(`Token inválido o expirado en APISPERU (${directRes.status}).`);
+    const detail = json ? extractErrorMessage(json.message ?? json.error, '') : '';
+    throw new Error(detail || `Token inválido o expirado en APISPERU (${directRes.status}).`);
   }
   if (directRes.status === 404) {
-    throw new Error('No se encontraron datos en APISPERU (404).');
+    const detail = json ? extractErrorMessage(json.message ?? json.error, '') : '';
+    throw new Error(detail || 'No se encontraron datos en APISPERU (404).');
   }
   if (!directRes.ok) {
-    throw new Error(`APISPERU devolvió estado HTTP ${directRes.status}.`);
+    const detail = json ? extractErrorMessage(json.message ?? json.error, '') : '';
+    throw new Error(detail || `APISPERU devolvió estado HTTP ${directRes.status}.`);
   }
 
-  const json = (await directRes.json().catch(() => null)) as Record<string, unknown> | null;
   if (!json) {
     throw new Error('APISPERU devolvió una respuesta inválida.');
   }
@@ -546,7 +592,7 @@ export async function fetchApisPeruExchangeRate(
   const cleanProvider = (provider || 'auto').trim().toLowerCase();
 
   // Primary path: Same-origin Express backend proxy (zero CORS, parallel allowlisted providers + SUNAT Oficial)
-  let backendReturnedJson = false;
+  let ownBackendResponded = false;
   let backendError: Error | null = null;
   try {
     const headers: Record<string, string> = { Accept: 'application/json' };
@@ -563,6 +609,7 @@ export async function fetchApisPeruExchangeRate(
     const url = qs ? `/api/tipo-cambio?${qs}` : '/api/tipo-cambio';
 
     const res = await fetchWithSafeTimeout(url, { method: 'GET', headers }, 12000);
+    const isOwnBackend = res.headers.get('x-mega-erp-api') === '1';
     const contentType = res.headers.get('content-type') || '';
     const isJson = contentType.includes('application/json');
     const json = isJson
@@ -570,7 +617,6 @@ export async function fetchApisPeruExchangeRate(
       : null;
 
     if (isJson && json) {
-      backendReturnedJson = true;
       if (res.ok) {
         const venta = Number(json.venta);
         const compra = Number(json.compra ?? venta);
@@ -585,21 +631,30 @@ export async function fetchApisPeruExchangeRate(
           };
         }
       }
-      if (json.error) {
-        backendError = new Error(String(json.error));
+      if (isOwnBackend) {
+        ownBackendResponded = true;
+        if (json.error) {
+          backendError = new Error(
+            extractErrorMessage(
+              json.error,
+              'No se pudo obtener el Tipo de Cambio desde el servidor.'
+            )
+          );
+        }
       }
     }
   } catch (err) {
-    backendError =
-      err instanceof Error ? err : new Error('No se pudo conectar con el servidor de Tipo de Cambio.');
+    backendError = new Error(
+      extractErrorMessage(err, 'No se pudo conectar con el servidor de Tipo de Cambio.')
+    );
   }
 
-  // If the Express backend responded with an explicit JSON error, do not fall into external proxies
-  if (backendReturnedJson && backendError) {
+  // Only short-circuit if OUR Express backend explicitly returned an error (not a gateway/proxy 404/401 JSON)
+  if (ownBackendResponded && backendError) {
     throw backendError;
   }
 
-  // Fallback path (only when /api/tipo-cambio is absent on static hosting):
+  // Direct CORS-native browser fallback (works even on static/proxied deployments without Express):
   // 1. Direct CORS-simple APISPERU call if user configured a JWT token
   if (cleanToken && cleanToken.startsWith('eyJ')) {
     const endpoints = [
@@ -732,7 +787,7 @@ export async function lookupDniOrRuc(
     headers['X-Api-Provider'] = cleanProvider;
   }
 
-  let backendReturnedJson = false;
+  let ownBackendResponded = false;
   let backendError: Error | null = null;
   try {
     const params = new URLSearchParams();
@@ -744,6 +799,7 @@ export async function lookupDniOrRuc(
       { method: 'GET', headers },
       12000
     );
+    const isOwnBackend = res.headers.get('x-mega-erp-api') === '1';
     const contentType = res.headers.get('content-type') || '';
     const isJson = contentType.includes('application/json');
     const json = isJson
@@ -751,7 +807,6 @@ export async function lookupDniOrRuc(
       : null;
 
     if (isJson && json) {
-      backendReturnedJson = true;
       if (res.ok && json.nombre) {
         return {
           documento: String(json.documento || doc),
@@ -765,23 +820,29 @@ export async function lookupDniOrRuc(
           cached: Boolean(json.cached),
         };
       }
-      if (json.error) {
-        backendError = new Error(String(json.error));
-      } else if (!res.ok) {
-        backendError = new Error(`No se pudo consultar el ${tipo} ${doc} (HTTP ${res.status}).`);
+      if (isOwnBackend) {
+        ownBackendResponded = true;
+        if (json.error) {
+          backendError = new Error(
+            extractErrorMessage(json.error, `No se pudo consultar el ${tipo} ${doc}.`)
+          );
+        } else if (!res.ok) {
+          backendError = new Error(`No se pudo consultar el ${tipo} ${doc} (HTTP ${res.status}).`);
+        }
       }
     }
   } catch (err) {
-    backendError =
-      err instanceof Error ? err : new Error(`No se pudo consultar el ${tipo} ${doc}.`);
+    backendError = new Error(
+      extractErrorMessage(err, `No se pudo consultar el ${tipo} ${doc}.`)
+    );
   }
 
-  // If Express backend responded with an explicit JSON error (404/429/502), surface it cleanly
-  if (backendReturnedJson && backendError) {
+  // Only short-circuit if OUR Express backend explicitly returned a domain error (404/429/400)
+  if (ownBackendResponded && backendError) {
     throw backendError;
   }
 
-  // Secondary direct CORS-simple fallback (only when /api/consulta is absent on static hosting)
+  // Secondary direct CORS-simple fallback (works directly in the browser when /api/consulta is absent or proxied)
   if (cleanToken) {
     const endpoint =
       tipo === 'DNI'
@@ -790,7 +851,12 @@ export async function lookupDniOrRuc(
 
     const { data, viaProxy } = await fetchWithCorsFallback(endpoint, cleanToken);
     if (data.success === false) {
-      throw new Error(String(data.message || `No se encontraron datos para el ${tipo} ${doc}.`));
+      throw new Error(
+        extractErrorMessage(
+          data.message ?? data.error,
+          `No se encontraron datos para el ${tipo} ${doc}.`
+        )
+      );
     }
 
     if (tipo === 'DNI') {

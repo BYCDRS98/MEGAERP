@@ -286,6 +286,12 @@ async function startServer() {
   app.disable('x-powered-by');
   app.use(express.json({ limit: '2mb' }));
 
+  // Tag all Express API responses so the frontend can distinguish real backend JSON from proxy/gateway errors
+  app.use('/api', (_req: Request, res: Response, next) => {
+    res.setHeader('X-Mega-Erp-Api', '1');
+    next();
+  });
+
   // Health check
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true, service: 'mega-erp-api', timestamp: new Date().toISOString() });

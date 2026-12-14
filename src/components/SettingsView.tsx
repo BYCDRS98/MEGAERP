@@ -72,6 +72,7 @@ import type {
 import {
   applyRoundingRule,
   extractCleanApiToken,
+  extractErrorMessage,
   fetchApisPeruExchangeRate,
   formatPEN,
   getGoalForMonth,
@@ -566,7 +567,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         message: summary,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Error al guardar APIs.';
+      const msg = extractErrorMessage(err, 'Error al guardar APIs.');
       setApiSaveFeedback({ type: 'error', message: msg });
       onNotify({ type: 'error', title: 'Error al guardar APIs', message: msg });
     } finally {
@@ -595,7 +596,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         tcProvider: provider,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Error de conexión';
+      const msg = extractErrorMessage(err, 'Error de conexión al consultar Tipo de Cambio.');
       setTcTestResult(`Error: ${msg}`);
       onNotify({ type: 'error', title: 'Fallo al consultar TC', message: msg });
     } finally {
@@ -629,7 +630,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         message: res.nombre,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Error en consulta DNI/RUC';
+      const msg = extractErrorMessage(err, 'Error en consulta DNI/RUC.');
       setDniTestResult(`Error: ${msg}`);
       onNotify({ type: 'error', title: 'Error API DNI/RUC', message: msg });
     } finally {
