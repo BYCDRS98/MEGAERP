@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import express, { type Request, type Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -64,6 +65,28 @@ interface LookupPayload {
 const tcCache = new TtlCache<ExchangeRatePayload>(10);
 const docCache = new TtlCache<LookupPayload>(400);
 
+const ALLOWED_API_PROVIDERS = new Set([
+  'auto',
+  'apisperu',
+  'apiperu_dev',
+  'apis_net_pe',
+  'apidev_pe',
+  'decolecta',
+  'json_pe',
+  'migo_pe',
+]);
+
+function sanitizeProvider(raw: unknown): string {
+  if (typeof raw !== 'string') return 'auto';
+  const clean = raw.trim().toLowerCase();
+  return ALLOWED_API_PROVIDERS.has(clean) ? clean : 'auto';
+}
+
+function tokenFingerprint(token: string): string {
+  if (!token) return 'public';
+  return crypto.createHash('sha256').update(token).digest('hex').slice(0, 12);
+}
+
 function sanitizeToken(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   const trimmed = raw.trim();
@@ -91,22 +114,32 @@ function waitApisNetSlot(): Promise<void> {
 async function fetchJsonWithRetry(
   url: string,
   headers: Record<string, string>,
-  retries = 2
+  retries = 2,
+  options?: { method?: 'GET' | 'POST'; body?: Record<string, unknown> }
 ): Promise<{ ok: boolean; status: number; data: Record<string, unknown> | null }> {
   const isPublicApisNet = url.startsWith('https://api.apis.net.pe/v1/');
+  const method = options?.method || 'GET';
 
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
       if (isPublicApisNet) {
         await waitApisNetSlot();
       }
+      const reqHeaders: Record<string, string> = {
+        Accept: 'application/json',
+        'User-Agent': 'MegaERP-Server/1.0',
+        ...headers,
+      };
+      let bodyText: string | undefined;
+      if (method === 'POST' && options?.body !== undefined) {
+        reqHeaders['Content-Type'] = 'application/json';
+        bodyText = JSON.stringify(options.body);
+      }
+
       const res = await fetch(url, {
-        method: 'GET',
-        headers: {
-          Accept: 'application/json',
-          'User-Agent': 'MegaERP-Server/1.0',
-          ...headers,
-        },
+        method,
+        headers: reqHeaders,
+        body: bodyText,
         signal: AbortSignal.timeout(8000),
       });
 
@@ -132,6 +165,36 @@ async function fetchJsonWithRetry(
     }
   }
   return { ok: false, status: 502, data: null };
+}
+
+function unwrapDataRecord(raw: Record<string, unknown> | null): Record<string, unknown> | null {
+  if (!raw) return null;
+  if (raw.data && typeof raw.data === 'object' && !Array.isArray(raw.data)) {
+    return raw.data as Record<string, unknown>;
+  }
+  return raw;
+}
+
+function extractExchangeRate(
+  raw: Record<string, unknown> | null,
+  source: string
+): ExchangeRatePayload | null {
+  const d = unwrapDataRecord(raw);
+  if (!d) return null;
+  const venta = Number(
+    d.precioVenta ?? d.precio_venta ?? d.venta ?? d.sell ?? d.sale ?? d.sale_price
+  );
+  const compra = Number(
+    d.precioCompra ?? d.precio_compra ?? d.compra ?? d.buy ?? d.purchase ?? d.buy_price ?? venta
+  );
+  if (!Number.isFinite(venta) || venta <= 0) return null;
+  return {
+    venta,
+    compra: Number.isFinite(compra) && compra > 0 ? compra : venta,
+    fecha: String(d.fecha || d.date || d.fecha_busqueda || new Date().toISOString().slice(0, 10)),
+    source,
+    origen: 'api',
+  };
 }
 
 function cleanSunatField(v: unknown): string {
@@ -203,13 +266,14 @@ async function startServer() {
     res.json({ ok: true, service: 'mega-erp-api', timestamp: new Date().toISOString() });
   });
 
-  // Live SUNAT Exchange Rate Endpoint (supports APISPERU token, apis.net.pe v2 token, free SUNAT v1, and open.er-api backup)
+  // Live SUNAT Exchange Rate Endpoint (supports allowlisted token providers + free SUNAT v1 + open.er-api backup)
   app.get('/api/tipo-cambio', async (req: Request, res: Response) => {
     const headerToken = sanitizeToken(req.headers['x-api-token']);
     const envToken = sanitizeToken(process.env.APISPERU_TC_TOKEN || process.env.APISPERU_TOKEN);
     const activeToken = headerToken || envToken;
+    const provider = sanitizeProvider(req.query.provider ?? req.headers['x-api-provider']);
     const forceRefresh = req.query.force === '1';
-    const cacheKey = activeToken ? 'tc:token' : 'tc:public';
+    const cacheKey = `tc:${provider}:${tokenFingerprint(activeToken)}`;
 
     if (!forceRefresh) {
       const cached = tcCache.get(cacheKey);
@@ -219,26 +283,39 @@ async function startServer() {
       }
     }
 
-    // 1. If user or server configured a token, try APISPERU & apis.net.pe v2 first
-    if (activeToken) {
-      const apisperuUrls = [
-        `https://dniruc.apisperu.com/api/v1/tipo-de-cambio?token=${encodeURIComponent(activeToken)}`,
-        `https://dniruc.apisperu.com/api/v1/tipo-cambio?token=${encodeURIComponent(activeToken)}`,
-      ];
+    const shouldTry = (id: string) => provider === 'auto' || provider === id;
+    const todayIso = new Date().toISOString().slice(0, 10);
 
-      for (const url of apisperuUrls) {
-        const result = await fetchJsonWithRetry(url, { Authorization: `Bearer ${activeToken}` }, 0);
-        if (result.ok && result.data) {
-          const venta = Number(result.data.precioVenta ?? result.data.venta ?? result.data.sell);
-          const compra = Number(result.data.precioCompra ?? result.data.compra ?? result.data.buy ?? venta);
-          if (Number.isFinite(venta) && venta > 0) {
-            const payload: ExchangeRatePayload = {
-              venta,
-              compra: Number.isFinite(compra) && compra > 0 ? compra : venta,
-              fecha: String(result.data.fecha || new Date().toISOString().slice(0, 10)),
-              source: 'APISPERU SUNAT',
-              origen: 'api',
-            };
+    // 1. If user or server configured a token, try vetted Peruvian exchange-rate providers
+    if (activeToken) {
+      if (shouldTry('apisperu')) {
+        const apisperuUrls = [
+          `https://dniruc.apisperu.com/api/v1/tipo-de-cambio?token=${encodeURIComponent(activeToken)}`,
+          `https://dniruc.apisperu.com/api/v1/tipo-cambio?token=${encodeURIComponent(activeToken)}`,
+        ];
+        for (const url of apisperuUrls) {
+          const result = await fetchJsonWithRetry(url, { Authorization: `Bearer ${activeToken}` }, 0);
+          if (result.ok) {
+            const payload = extractExchangeRate(result.data, 'APISPERU SUNAT');
+            if (payload) {
+              tcCache.set(cacheKey, payload, 20 * 60 * 1000);
+              res.json({ ...payload, cached: false });
+              return;
+            }
+          }
+        }
+      }
+
+      if (shouldTry('apiperu_dev')) {
+        const apiperuDev = await fetchJsonWithRetry(
+          'https://apiperu.dev/api/tipo_de_cambio',
+          { Authorization: `Bearer ${activeToken}` },
+          0,
+          { method: 'POST', body: { fecha: todayIso } }
+        );
+        if (apiperuDev.ok && apiperuDev.data?.success !== false) {
+          const payload = extractExchangeRate(apiperuDev.data, 'SUNAT (apiperu.dev)');
+          if (payload) {
             tcCache.set(cacheKey, payload, 20 * 60 * 1000);
             res.json({ ...payload, cached: false });
             return;
@@ -246,25 +323,85 @@ async function startServer() {
         }
       }
 
-      const apisNetV2 = await fetchJsonWithRetry(
-        'https://api.apis.net.pe/v2/sunat/tipo-cambio',
-        { Authorization: `Bearer ${activeToken}` },
-        0
-      );
-      if (apisNetV2.ok && apisNetV2.data) {
-        const venta = Number(apisNetV2.data.precioVenta ?? apisNetV2.data.venta);
-        const compra = Number(apisNetV2.data.precioCompra ?? apisNetV2.data.compra ?? venta);
-        if (Number.isFinite(venta) && venta > 0) {
-          const payload: ExchangeRatePayload = {
-            venta,
-            compra: Number.isFinite(compra) && compra > 0 ? compra : venta,
-            fecha: String(apisNetV2.data.fecha || new Date().toISOString().slice(0, 10)),
-            source: 'SUNAT (apis.net.pe v2)',
-            origen: 'api',
-          };
-          tcCache.set(cacheKey, payload, 20 * 60 * 1000);
-          res.json({ ...payload, cached: false });
-          return;
+      if (shouldTry('apis_net_pe')) {
+        const apisNetV2 = await fetchJsonWithRetry(
+          'https://api.apis.net.pe/v2/sunat/tipo-cambio',
+          { Authorization: `Bearer ${activeToken}` },
+          0
+        );
+        if (apisNetV2.ok) {
+          const payload = extractExchangeRate(apisNetV2.data, 'SUNAT (apis.net.pe v2)');
+          if (payload) {
+            tcCache.set(cacheKey, payload, 20 * 60 * 1000);
+            res.json({ ...payload, cached: false });
+            return;
+          }
+        }
+      }
+
+      if (shouldTry('apidev_pe')) {
+        const apidevRes = await fetchJsonWithRetry(
+          'https://api.apidev.pe/api/tipo-cambio',
+          { Authorization: `Bearer ${activeToken}` },
+          0
+        );
+        if (apidevRes.ok && apidevRes.data?.success !== false) {
+          const payload = extractExchangeRate(apidevRes.data, 'SUNAT (apidev.pe)');
+          if (payload) {
+            tcCache.set(cacheKey, payload, 20 * 60 * 1000);
+            res.json({ ...payload, cached: false });
+            return;
+          }
+        }
+      }
+
+      if (shouldTry('decolecta')) {
+        const decoRes = await fetchJsonWithRetry(
+          'https://api.decolecta.com/v1/tipo-cambio/sunat',
+          { Authorization: `Bearer ${activeToken}` },
+          0
+        );
+        if (decoRes.ok) {
+          const payload = extractExchangeRate(decoRes.data, 'SUNAT (Decolecta)');
+          if (payload) {
+            tcCache.set(cacheKey, payload, 20 * 60 * 1000);
+            res.json({ ...payload, cached: false });
+            return;
+          }
+        }
+      }
+
+      if (shouldTry('json_pe')) {
+        const jsonPeRes = await fetchJsonWithRetry(
+          'https://api.json.pe/api/tipo-de-cambio',
+          { Authorization: `Bearer ${activeToken}` },
+          0,
+          { method: 'POST', body: {} }
+        );
+        if (jsonPeRes.ok && jsonPeRes.data?.success !== false) {
+          const payload = extractExchangeRate(jsonPeRes.data, 'SUNAT (json.pe)');
+          if (payload) {
+            tcCache.set(cacheKey, payload, 20 * 60 * 1000);
+            res.json({ ...payload, cached: false });
+            return;
+          }
+        }
+      }
+
+      if (shouldTry('migo_pe')) {
+        const migoRes = await fetchJsonWithRetry(
+          'https://api.migo.pe/api/v1/exchange/latest',
+          {},
+          0,
+          { method: 'POST', body: { token: activeToken } }
+        );
+        if (migoRes.ok && migoRes.data?.success !== false) {
+          const payload = extractExchangeRate(migoRes.data, 'SUNAT (Migo.pe)');
+          if (payload) {
+            tcCache.set(cacheKey, payload, 20 * 60 * 1000);
+            res.json({ ...payload, cached: false });
+            return;
+          }
         }
       }
     }
@@ -339,54 +476,102 @@ async function startServer() {
     }
 
     const tipoUpper: 'DNI' | 'RUC' = rawTipo === 'dni' ? 'DNI' : 'RUC';
-    const cacheKey = `${rawTipo}:${numero}`;
-    const cached = docCache.get(cacheKey);
-    if (cached) {
-      res.json({ ...cached, cached: true });
-      return;
-    }
-
     const headerToken = sanitizeToken(req.headers['x-api-token']);
     const envToken = sanitizeToken(process.env.APISPERU_DNI_TOKEN || process.env.APISPERU_TOKEN);
     const activeToken = headerToken || envToken;
+    const provider = sanitizeProvider(req.query.provider ?? req.headers['x-api-provider']);
+    const forceRefresh = req.query.force === '1';
+    const cacheKey = `${rawTipo}:${numero}:${provider}:${tokenFingerprint(activeToken)}`;
 
-    // 1. If token is configured, try APISPERU & apis.net.pe v2
+    if (!forceRefresh) {
+      const cached = docCache.get(cacheKey);
+      if (cached) {
+        res.json({ ...cached, cached: true });
+        return;
+      }
+    }
+
+    const shouldTry = (id: string) => provider === 'auto' || provider === id;
+
+    // 1. If token is configured, try allowlisted Peruvian DNI/RUC providers
     if (activeToken) {
-      const apisperuUrl = `https://dniruc.apisperu.com/api/v1/${rawTipo}/${numero}?token=${encodeURIComponent(activeToken)}`;
-      const apRes = await fetchJsonWithRetry(apisperuUrl, { Authorization: `Bearer ${activeToken}` }, 0);
-      if (apRes.ok && apRes.data && apRes.data.success !== false) {
-        if (tipoUpper === 'DNI') {
-          const nombre = [
-            apRes.data.nombres,
-            apRes.data.apellidoPaterno,
-            apRes.data.apellidoMaterno,
-          ]
-            .filter(Boolean)
-            .join(' ')
-            .trim();
-          if (nombre) {
-            const payload: LookupPayload = {
-              documento: numero,
-              tipo: 'DNI',
-              nombre,
-              direccion: buildAddressFromFields(apRes.data),
-              source: 'APISPERU RENIEC',
-            };
-            docCache.set(cacheKey, payload, 24 * 60 * 60 * 1000);
-            res.json({ ...payload, cached: false });
-            return;
+      if (shouldTry('apisperu')) {
+        const apisperuUrl = `https://dniruc.apisperu.com/api/v1/${rawTipo}/${numero}?token=${encodeURIComponent(activeToken)}`;
+        const apRes = await fetchJsonWithRetry(
+          apisperuUrl,
+          { Authorization: `Bearer ${activeToken}` },
+          0
+        );
+        if (apRes.ok && apRes.data && apRes.data.success !== false) {
+          if (tipoUpper === 'DNI') {
+            const nombre = [
+              apRes.data.nombres,
+              apRes.data.apellidoPaterno,
+              apRes.data.apellidoMaterno,
+            ]
+              .filter(Boolean)
+              .join(' ')
+              .trim();
+            if (nombre) {
+              const payload: LookupPayload = {
+                documento: numero,
+                tipo: 'DNI',
+                nombre,
+                direccion: buildAddressFromFields(apRes.data),
+                source: 'APISPERU RENIEC',
+              };
+              docCache.set(cacheKey, payload, 24 * 60 * 60 * 1000);
+              res.json({ ...payload, cached: false });
+              return;
+            }
+          } else {
+            const nombre = String(apRes.data.razonSocial || apRes.data.nombre || '').trim();
+            if (nombre) {
+              const payload: LookupPayload = {
+                documento: numero,
+                tipo: 'RUC',
+                nombre,
+                direccion: buildAddressFromFields(apRes.data),
+                estado: apRes.data.estado ? String(apRes.data.estado) : undefined,
+                condicion: apRes.data.condicion ? String(apRes.data.condicion) : undefined,
+                source: 'APISPERU SUNAT',
+              };
+              docCache.set(cacheKey, payload, 24 * 60 * 60 * 1000);
+              res.json({ ...payload, cached: false });
+              return;
+            }
           }
-        } else {
-          const nombre = String(apRes.data.razonSocial || apRes.data.nombre || '').trim();
+        }
+      }
+
+      if (shouldTry('apiperu_dev')) {
+        const devUrl =
+          tipoUpper === 'DNI' ? 'https://apiperu.dev/api/dni' : 'https://apiperu.dev/api/ruc';
+        const devBody = tipoUpper === 'DNI' ? { dni: numero } : { ruc: numero };
+        const devRes = await fetchJsonWithRetry(
+          devUrl,
+          { Authorization: `Bearer ${activeToken}` },
+          0,
+          { method: 'POST', body: devBody }
+        );
+        const d = unwrapDataRecord(devRes.data);
+        if (devRes.ok && devRes.data?.success !== false && d) {
+          const nombre =
+            tipoUpper === 'DNI'
+              ? String(
+                  d.nombre_completo ||
+                    [d.nombres, d.apellido_paterno, d.apellido_materno].filter(Boolean).join(' ')
+                ).trim()
+              : String(d.nombre_o_razon_social || d.razon_social || d.nombre || '').trim();
           if (nombre) {
             const payload: LookupPayload = {
               documento: numero,
-              tipo: 'RUC',
+              tipo: tipoUpper,
               nombre,
-              direccion: buildAddressFromFields(apRes.data),
-              estado: apRes.data.estado ? String(apRes.data.estado) : undefined,
-              condicion: apRes.data.condicion ? String(apRes.data.condicion) : undefined,
-              source: 'APISPERU SUNAT',
+              direccion: buildAddressFromFields(d),
+              estado: d.estado ? String(d.estado) : undefined,
+              condicion: d.condicion ? String(d.condicion) : undefined,
+              source: tipoUpper === 'DNI' ? 'apiperu.dev RENIEC' : 'apiperu.dev SUNAT',
             };
             docCache.set(cacheKey, payload, 24 * 60 * 60 * 1000);
             res.json({ ...payload, cached: false });
@@ -395,34 +580,75 @@ async function startServer() {
         }
       }
 
-      const v2Url =
-        tipoUpper === 'DNI'
-          ? `https://api.apis.net.pe/v2/reniec/dni?numero=${numero}`
-          : `https://api.apis.net.pe/v2/sunat/ruc?numero=${numero}`;
-      const v2Res = await fetchJsonWithRetry(v2Url, { Authorization: `Bearer ${activeToken}` }, 0);
-      if (v2Res.ok && v2Res.data) {
-        const nombre =
+      if (shouldTry('apis_net_pe')) {
+        const v2Url =
           tipoUpper === 'DNI'
-            ? String(
-                v2Res.data.nombreCompleto ||
-                  [v2Res.data.nombres, v2Res.data.apellidoPaterno, v2Res.data.apellidoMaterno]
-                    .filter(Boolean)
-                    .join(' ')
-              ).trim()
-            : String(v2Res.data.razonSocial || v2Res.data.nombre || '').trim();
-        if (nombre) {
-          const payload: LookupPayload = {
-            documento: numero,
-            tipo: tipoUpper,
-            nombre,
-            direccion: buildAddressFromFields(v2Res.data),
-            estado: v2Res.data.estado ? String(v2Res.data.estado) : undefined,
-            condicion: v2Res.data.condicion ? String(v2Res.data.condicion) : undefined,
-            source: tipoUpper === 'DNI' ? 'RENIEC (v2)' : 'SUNAT (v2)',
-          };
-          docCache.set(cacheKey, payload, 24 * 60 * 60 * 1000);
-          res.json({ ...payload, cached: false });
-          return;
+            ? `https://api.apis.net.pe/v2/reniec/dni?numero=${numero}`
+            : `https://api.apis.net.pe/v2/sunat/ruc?numero=${numero}`;
+        const v2Res = await fetchJsonWithRetry(v2Url, { Authorization: `Bearer ${activeToken}` }, 0);
+        if (v2Res.ok && v2Res.data) {
+          const nombre =
+            tipoUpper === 'DNI'
+              ? String(
+                  v2Res.data.nombreCompleto ||
+                    [v2Res.data.nombres, v2Res.data.apellidoPaterno, v2Res.data.apellidoMaterno]
+                      .filter(Boolean)
+                      .join(' ')
+                ).trim()
+              : String(v2Res.data.razonSocial || v2Res.data.nombre || '').trim();
+          if (nombre) {
+            const payload: LookupPayload = {
+              documento: numero,
+              tipo: tipoUpper,
+              nombre,
+              direccion: buildAddressFromFields(v2Res.data),
+              estado: v2Res.data.estado ? String(v2Res.data.estado) : undefined,
+              condicion: v2Res.data.condicion ? String(v2Res.data.condicion) : undefined,
+              source: tipoUpper === 'DNI' ? 'RENIEC (v2)' : 'SUNAT (v2)',
+            };
+            docCache.set(cacheKey, payload, 24 * 60 * 60 * 1000);
+            res.json({ ...payload, cached: false });
+            return;
+          }
+        }
+      }
+
+      if (shouldTry('decolecta')) {
+        const decoUrl =
+          tipoUpper === 'DNI'
+            ? `https://api.decolecta.com/v1/reniec/dni?numero=${numero}`
+            : `https://api.decolecta.com/v1/sunat/ruc?numero=${numero}`;
+        const decoRes = await fetchJsonWithRetry(
+          decoUrl,
+          { Authorization: `Bearer ${activeToken}` },
+          0
+        );
+        const d = unwrapDataRecord(decoRes.data);
+        if (decoRes.ok && d) {
+          const nombre =
+            tipoUpper === 'DNI'
+              ? String(
+                  d.full_name ||
+                    d.nombreCompleto ||
+                    [d.first_name || d.nombres, d.first_last_name || d.apellidoPaterno, d.second_last_name || d.apellidoMaterno]
+                      .filter(Boolean)
+                      .join(' ')
+                ).trim()
+              : String(d.razon_social || d.razonSocial || d.nombre || '').trim();
+          if (nombre) {
+            const payload: LookupPayload = {
+              documento: numero,
+              tipo: tipoUpper,
+              nombre,
+              direccion: buildAddressFromFields(d),
+              estado: d.estado ? String(d.estado) : undefined,
+              condicion: d.condicion ? String(d.condicion) : undefined,
+              source: tipoUpper === 'DNI' ? 'Decolecta RENIEC' : 'Decolecta SUNAT',
+            };
+            docCache.set(cacheKey, payload, 24 * 60 * 60 * 1000);
+            res.json({ ...payload, cached: false });
+            return;
+          }
         }
       }
     }

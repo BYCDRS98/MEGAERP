@@ -239,7 +239,7 @@ export default function App() {
 
       setTcLoading(true);
       try {
-        const res = await fetchApisPeruExchangeRate(cfg.tcToken, force);
+        const res = await fetchApisPeruExchangeRate(cfg.tcToken, force, cfg.tcProvider);
         setTipoCambio(res.venta);
         setTipoCambioCompra(res.compra);
         setTcSource('api');
@@ -608,14 +608,20 @@ export default function App() {
       let effectiveAutoFetchTc = apiSettings.autoFetchTc;
       if (cfgMap.apis) {
         const remoteApis = cfgMap.apis as Partial<ApiSettings>;
+        const localPrefs = loadApiSettings();
         const mergedApis: ApiSettings = {
           ...DEFAULT_API_SETTINGS,
-          ...loadApiSettings(),
+          ...localPrefs,
           ...remoteApis,
+          tcToken: typeof remoteApis.tcToken === 'string' ? remoteApis.tcToken.trim() : '',
+          dniRucToken:
+            typeof remoteApis.dniRucToken === 'string' ? remoteApis.dniRucToken.trim() : '',
+          tcProvider: remoteApis.tcProvider || localPrefs.tcProvider || 'auto',
+          dniRucProvider: remoteApis.dniRucProvider || localPrefs.dniRucProvider || 'auto',
           manualTc:
             Number(remoteApis.manualTc) > 0
               ? Number(remoteApis.manualTc)
-              : loadApiSettings().manualTc,
+              : localPrefs.manualTc,
         };
         effectiveAutoFetchTc = mergedApis.autoFetchTc;
         setApiSettings(mergedApis);
@@ -1030,31 +1036,53 @@ export default function App() {
     };
   }, [currentUser?.uid, currentUser?.nombre, reloadProductos]);
 
-  const handleUpdateApiSettings = async (next: ApiSettings) => {
-    setApiSettings(next);
-    saveApiSettings(next);
-    if (!next.autoFetchTc) {
-      setTipoCambio(next.manualTc || 3.75);
-      setTipoCambioCompra(Math.max(0.1, (next.manualTc || 3.75) - 0.02));
-      setTcSource('manual');
-      setTcSourceLabel('Manual');
-      setTcStatus('stale');
-    } else if (!apiSettings.autoFetchTc && next.autoFetchTc) {
-      syncExchangeRate(next, false, true);
-    }
+  const handleUpdateApiSettings = async (next: ApiSettings): Promise<boolean> => {
+    const normalized: ApiSettings = {
+      ...DEFAULT_API_SETTINGS,
+      ...next,
+      tcToken: (next.tcToken || '').trim(),
+      dniRucToken: (next.dniRucToken || '').trim(),
+      tcProvider: next.tcProvider || 'auto',
+      dniRucProvider: next.dniRucProvider || 'auto',
+      manualTc: Number(next.manualTc) > 0 ? Number(next.manualTc) : 3.75,
+    };
+
     try {
-      await saveConfigSection('apis', next as unknown as Record<string, unknown>);
+      await saveConfigSection('apis', normalized as unknown as Record<string, unknown>);
       await saveConfigSection('parametros_generales', {
-        tipo_cambio: next.manualTc || tipoCambio,
+        tipo_cambio: normalized.manualTc || tipoCambio,
         moneda: 'PEN',
         stock_minimo: alertSettings.lowStockThreshold,
       });
+
+      const prevTcToken = apiSettings.tcToken;
+      const prevTcProvider = apiSettings.tcProvider;
+      const prevAutoFetch = apiSettings.autoFetchTc;
+
+      setApiSettings(normalized);
+      saveApiSettings(normalized);
+
+      if (!normalized.autoFetchTc) {
+        setTipoCambio(normalized.manualTc || 3.75);
+        setTipoCambioCompra(Math.max(0.1, (normalized.manualTc || 3.75) - 0.02));
+        setTcSource('manual');
+        setTcSourceLabel('Manual');
+        setTcStatus('stale');
+      } else if (
+        !prevAutoFetch ||
+        prevTcToken !== normalized.tcToken ||
+        prevTcProvider !== normalized.tcProvider
+      ) {
+        void syncExchangeRate(normalized, true, true);
+      }
+      return true;
     } catch (err) {
       notify({
         type: 'error',
         title: 'Error al guardar APIs en Supabase',
         message: err instanceof Error ? err.message : 'Verifica la conexión con la base de datos.',
       });
+      return false;
     }
   };
 

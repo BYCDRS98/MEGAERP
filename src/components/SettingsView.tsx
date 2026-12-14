@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Eye,
@@ -53,6 +53,7 @@ import { SystemAuditLogView } from './SystemAuditLogView';
 import type {
   AdelantoDoc,
   AlertSettings,
+  ApiProviderId,
   ApiSettings,
   CompanyInfo,
   CompraDoc,
@@ -70,6 +71,7 @@ import type {
 } from '../types';
 import {
   applyRoundingRule,
+  extractCleanApiToken,
   fetchApisPeruExchangeRate,
   formatPEN,
   getGoalForMonth,
@@ -96,7 +98,7 @@ const MONTH_NAMES_ES = [
 
 interface SettingsViewProps {
   apiSettings: ApiSettings;
-  onUpdateApiSettings: (next: ApiSettings) => void;
+  onUpdateApiSettings: (next: ApiSettings) => void | Promise<boolean | void>;
   roundingRule: RoundingRule;
   onUpdateRoundingRule: (rule: RoundingRule) => void;
   logos: CorporateLogos;
@@ -179,8 +181,45 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [testingDni, setTestingDni] = useState(false);
   const [testDocInput, setTestDocInput] = useState('20100047218');
   const [dniTestResult, setDniTestResult] = useState<string | null>(null);
+  const [savingApis, setSavingApis] = useState(false);
+  const [apiSaveFeedback, setApiSaveFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+  const [apiDraft, setApiDraft] = useState<ApiSettings>(() => ({
+    ...apiSettings,
+    tcProvider: apiSettings.tcProvider || 'auto',
+    dniRucProvider: apiSettings.dniRucProvider || 'auto',
+  }));
   const [retryingSupabase, setRetryingSupabase] = useState(false);
   const [runningRealtimeTest, setRunningRealtimeTest] = useState(false);
+
+  useEffect(() => {
+    setApiDraft({
+      ...apiSettings,
+      tcProvider: apiSettings.tcProvider || 'auto',
+      dniRucProvider: apiSettings.dniRucProvider || 'auto',
+    });
+  }, [
+    apiSettings.tcToken,
+    apiSettings.dniRucToken,
+    apiSettings.tcProvider,
+    apiSettings.dniRucProvider,
+    apiSettings.manualTc,
+    apiSettings.autoFetchTc,
+  ]);
+
+  const hasUnsavedApiChanges = useMemo(() => {
+    return (
+      extractCleanApiToken(apiDraft.tcToken) !== extractCleanApiToken(apiSettings.tcToken) ||
+      extractCleanApiToken(apiDraft.dniRucToken) !==
+        extractCleanApiToken(apiSettings.dniRucToken) ||
+      (apiDraft.tcProvider || 'auto') !== (apiSettings.tcProvider || 'auto') ||
+      (apiDraft.dniRucProvider || 'auto') !== (apiSettings.dniRucProvider || 'auto') ||
+      Number(apiDraft.manualTc) !== Number(apiSettings.manualTc) ||
+      Boolean(apiDraft.autoFetchTc) !== Boolean(apiSettings.autoFetchTc)
+    );
+  }, [apiDraft, apiSettings]);
 
   const sampleBasePrice = 42.35;
   const sampleRounded = applyRoundingRule(sampleBasePrice, roundingRule);
@@ -485,11 +524,63 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const handleSaveApiSettings = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setSavingApis(true);
+    setApiSaveFeedback(null);
+    try {
+      const cleaned: ApiSettings = {
+        tcToken: extractCleanApiToken(apiDraft.tcToken),
+        dniRucToken: extractCleanApiToken(apiDraft.dniRucToken),
+        tcProvider: apiDraft.tcProvider || 'auto',
+        dniRucProvider: apiDraft.dniRucProvider || 'auto',
+        manualTc:
+          Number.isFinite(Number(apiDraft.manualTc)) && Number(apiDraft.manualTc) > 0
+            ? Number(apiDraft.manualTc)
+            : 3.75,
+        autoFetchTc: Boolean(apiDraft.autoFetchTc),
+      };
+      setApiDraft(cleaned);
+
+      const saved = await onUpdateApiSettings(cleaned);
+      if (saved === false) {
+        setApiSaveFeedback({
+          type: 'error',
+          message: 'No se pudo guardar en Supabase. Revisa tu conexión e intenta nuevamente.',
+        });
+        return;
+      }
+
+      const configuredLabels: string[] = [];
+      if (cleaned.dniRucToken) configuredLabels.push('API DNI/RUC');
+      if (cleaned.tcToken) configuredLabels.push('API Tipo de Cambio');
+      const summary =
+        configuredLabels.length > 0
+          ? `${configuredLabels.join(' y ')} guardadas en Supabase.`
+          : 'Configuración de APIs guardada en Supabase (modo oficial sin token).';
+
+      setApiSaveFeedback({ type: 'success', message: summary });
+      onNotify({
+        type: 'success',
+        title: 'APIs guardadas correctamente',
+        message: summary,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Error al guardar APIs.';
+      setApiSaveFeedback({ type: 'error', message: msg });
+      onNotify({ type: 'error', title: 'Error al guardar APIs', message: msg });
+    } finally {
+      setSavingApis(false);
+    }
+  };
+
   const handleTestTcConnection = async () => {
     setTestingTc(true);
     setTcTestResult(null);
     try {
-      const res = await fetchApisPeruExchangeRate(apiSettings.tcToken, true);
+      const cleanToken = extractCleanApiToken(apiDraft.tcToken);
+      const provider = apiDraft.tcProvider || 'auto';
+      const res = await fetchApisPeruExchangeRate(cleanToken, true, provider);
       setTcTestResult(
         `OK (${res.source || 'SUNAT Oficial'}): Venta S/ ${res.venta.toFixed(3)} · Compra S/ ${res.compra.toFixed(3)}${res.fecha ? ` · ${res.fecha}` : ''}`
       );
@@ -498,7 +589,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         title: `Tipo de cambio conectado (${res.source || 'SUNAT'})`,
         message: `Venta: S/ ${res.venta.toFixed(3)} · Compra: S/ ${res.compra.toFixed(3)}`,
       });
-      await onSyncExchangeRate(apiSettings);
+      await onSyncExchangeRate({
+        ...apiDraft,
+        tcToken: cleanToken,
+        tcProvider: provider,
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Error de conexión';
       setTcTestResult(`Error: ${msg}`);
@@ -518,7 +613,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setDniTestResult(null);
     try {
       const expected = cleanDoc.length === 8 ? 'DNI' : 'RUC';
-      const res = await lookupDniOrRuc(cleanDoc, apiSettings.dniRucToken, expected);
+      const cleanToken = extractCleanApiToken(apiDraft.dniRucToken);
+      const provider = apiDraft.dniRucProvider || 'auto';
+      const res = await lookupDniOrRuc(cleanDoc, cleanToken, expected, {
+        force: true,
+        provider,
+      });
       const meta = [res.estado, res.condicion].filter(Boolean).join(' · ');
       setDniTestResult(
         `OK (${res.source || 'SUNAT/RENIEC'}): ${res.nombre}${meta ? ` [${meta}]` : ''}${res.direccion ? ` — ${res.direccion}` : ''}`
@@ -3017,30 +3117,55 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {activeTab === 'apis' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
           {/* Tipo de Cambio y APIs */}
-          <section className="bg-white rounded-[26px] p-6 border border-neutral-200/80 shadow-2xs space-y-5">
-            <div className="flex items-center gap-2.5 pb-3 border-b border-neutral-100">
-              <div className="w-9 h-9 rounded-xl bg-[#f7f6f4] border border-neutral-200/80 text-[#1c1917] flex items-center justify-center shrink-0">
-                <Zap className="w-4 h-4" />
+          <form
+            onSubmit={handleSaveApiSettings}
+            className="bg-white rounded-[26px] p-6 border border-neutral-200/80 shadow-2xs space-y-5"
+          >
+            <div className="flex items-center justify-between gap-3 pb-3 border-b border-neutral-100">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-[#f7f6f4] border border-neutral-200/80 text-[#1c1917] flex items-center justify-center shrink-0">
+                  <Zap className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="font-display text-sm font-bold text-[#1c1917]">
+                    Tipo de Cambio SUNAT y DNI / RUC
+                  </h3>
+                  <p className="text-xs text-neutral-500">
+                    Configura tus tokens de API y guárdalos en Supabase para todo el ERP.
+                  </p>
+                </div>
               </div>
-              <div>
-                <h3 className="font-display text-sm font-bold text-[#1c1917]">
-                  Tipo de Cambio SUNAT y DNI / RUC
-                </h3>
-                <p className="text-xs text-neutral-500">
-                  Operativo en vivo vía servidor integrado. Token opcional para mayor cuota.
-                </p>
+              <div className="flex flex-wrap items-center justify-end gap-1.5">
+                <span
+                  className={`px-2.5 py-1 rounded-lg text-[10px] font-semibold border ${
+                    apiSettings.dniRucToken
+                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                      : 'bg-neutral-50 text-neutral-500 border-neutral-200'
+                  }`}
+                >
+                  DNI/RUC: {apiSettings.dniRucToken ? 'Configurada' : 'Pública'}
+                </span>
+                <span
+                  className={`px-2.5 py-1 rounded-lg text-[10px] font-semibold border ${
+                    apiSettings.tcToken
+                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                      : 'bg-neutral-50 text-neutral-500 border-neutral-200'
+                  }`}
+                >
+                  TC: {apiSettings.tcToken ? 'Configurada' : 'SUNAT Oficial'}
+                </span>
               </div>
             </div>
 
             <div className="rounded-2xl bg-[#f7f6f4] border border-neutral-200 p-4 flex items-center justify-between gap-4">
               <div>
                 <p className="text-xs font-bold text-[#1c1917]">
-                  {apiSettings.autoFetchTc
+                  {apiDraft.autoFetchTc
                     ? 'Actualización Automática vía API SUNAT'
                     : 'Usar Tipo de Cambio Manual Fijo'}
                 </p>
                 <p className="text-[11px] text-neutral-500 mt-0.5">
-                  {apiSettings.autoFetchTc
+                  {apiDraft.autoFetchTc
                     ? 'Consulta el tipo de cambio SUNAT real al iniciar y al refrescar.'
                     : 'Mantiene siempre el valor manual de respaldo en todo el ERP.'}
                 </p>
@@ -3048,20 +3173,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <button
                 type="button"
                 role="switch"
-                aria-checked={apiSettings.autoFetchTc}
-                onClick={() =>
-                  onUpdateApiSettings({
-                    ...apiSettings,
-                    autoFetchTc: !apiSettings.autoFetchTc,
-                  })
-                }
+                aria-checked={apiDraft.autoFetchTc}
+                onClick={() => {
+                  setApiSaveFeedback(null);
+                  setApiDraft((prev) => ({ ...prev, autoFetchTc: !prev.autoFetchTc }));
+                }}
                 className={`w-12 h-7 rounded-full p-1 transition-colors cursor-pointer shrink-0 ${
-                  apiSettings.autoFetchTc ? 'bg-[#2c2825]' : 'bg-neutral-300'
+                  apiDraft.autoFetchTc ? 'bg-[#2c2825]' : 'bg-neutral-300'
                 }`}
               >
                 <span
                   className={`block w-5 h-5 rounded-full bg-white shadow-xs transition-transform ${
-                    apiSettings.autoFetchTc ? 'translate-x-5' : 'translate-x-0'
+                    apiDraft.autoFetchTc ? 'translate-x-5' : 'translate-x-0'
                   }`}
                 />
               </button>
@@ -3075,32 +3198,74 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 type="number"
                 step="0.001"
                 min="0.1"
-                value={apiSettings.manualTc}
+                value={apiDraft.manualTc}
                 onChange={(e) => {
                   const v = parseFloat(e.target.value);
-                  onUpdateApiSettings({
-                    ...apiSettings,
+                  setApiSaveFeedback(null);
+                  setApiDraft((prev) => ({
+                    ...prev,
                     manualTc: Number.isFinite(v) && v > 0 ? v : 3.75,
-                  });
+                  }));
                 }}
                 className="w-full h-10 px-4 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white font-mono-num text-sm font-bold text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
               />
             </div>
 
-            <div className="space-y-2">
-              <label className="block text-xs font-semibold text-neutral-700">
-                Token API Tipo de Cambio (opcional)
-              </label>
+            {/* BLOQUE API TIPO DE CAMBIO */}
+            <div className="space-y-2.5 pt-2 border-t border-neutral-100">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="text-xs font-semibold text-neutral-700">
+                  API Tipo de Cambio (Token)
+                </label>
+                <div className="flex items-center gap-2">
+                  <select
+                    aria-label="Proveedor API Tipo de Cambio"
+                    value={apiDraft.tcProvider || 'auto'}
+                    onChange={(e) => {
+                      setApiSaveFeedback(null);
+                      setApiDraft((prev) => ({
+                        ...prev,
+                        tcProvider: e.target.value as ApiProviderId,
+                      }));
+                    }}
+                    className="h-7 px-2.5 rounded-lg border border-neutral-200 bg-[#f7f6f4] text-[11px] font-semibold text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
+                  >
+                    <option value="auto">Proveedor: Automático</option>
+                    <option value="apisperu">APISPERU</option>
+                    <option value="apiperu_dev">apiperu.dev</option>
+                    <option value="apis_net_pe">apis.net.pe v2</option>
+                    <option value="apidev_pe">apidev.pe</option>
+                    <option value="decolecta">Decolecta</option>
+                    <option value="json_pe">json.pe</option>
+                    <option value="migo_pe">Migo.pe</option>
+                  </select>
+                  {apiDraft.tcToken && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setApiSaveFeedback(null);
+                        setApiDraft((prev) => ({ ...prev, tcToken: '' }));
+                      }}
+                      className="text-[11px] font-semibold text-neutral-400 hover:text-red-600 cursor-pointer"
+                    >
+                      Limpiar
+                    </button>
+                  )}
+                </div>
+              </div>
               <div className="flex gap-2">
                 <div className="relative flex-1">
                   <input
                     type={showTcToken ? 'text' : 'password'}
                     data-case-mode="preserve"
-                    value={apiSettings.tcToken}
-                    onChange={(e) =>
-                      onUpdateApiSettings({ ...apiSettings, tcToken: e.target.value })
-                    }
-                    placeholder="Opcional: déjalo vacío para SUNAT Oficial"
+                    autoComplete="off"
+                    spellCheck={false}
+                    value={apiDraft.tcToken}
+                    onChange={(e) => {
+                      setApiSaveFeedback(null);
+                      setApiDraft((prev) => ({ ...prev, tcToken: e.target.value }));
+                    }}
+                    placeholder="Pega tu token API de Tipo de Cambio (o déjalo vacío para SUNAT Oficial)"
                     className="w-full h-10 pl-3.5 pr-10 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white font-mono-num text-xs focus:outline-none focus:border-[#2c2825]"
                   />
                   <button
@@ -3132,19 +3297,57 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               )}
             </div>
 
+            {/* BLOQUE API CONSULTA DNI / RUC */}
             <div className="space-y-2.5 pt-2 border-t border-neutral-100">
-              <label className="block text-xs font-semibold text-neutral-700">
-                Token API DNI / RUC (opcional)
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="text-xs font-semibold text-neutral-700">
+                  API Consulta DNI / RUC (Token)
+                </label>
+                <div className="flex items-center gap-2">
+                  <select
+                    aria-label="Proveedor API Consulta DNI y RUC"
+                    value={apiDraft.dniRucProvider || 'auto'}
+                    onChange={(e) => {
+                      setApiSaveFeedback(null);
+                      setApiDraft((prev) => ({
+                        ...prev,
+                        dniRucProvider: e.target.value as ApiProviderId,
+                      }));
+                    }}
+                    className="h-7 px-2.5 rounded-lg border border-neutral-200 bg-[#f7f6f4] text-[11px] font-semibold text-[#1c1917] focus:outline-none focus:border-[#2c2825]"
+                  >
+                    <option value="auto">Proveedor: Automático</option>
+                    <option value="apisperu">APISPERU</option>
+                    <option value="apiperu_dev">apiperu.dev</option>
+                    <option value="apis_net_pe">apis.net.pe v2</option>
+                    <option value="decolecta">Decolecta</option>
+                  </select>
+                  {apiDraft.dniRucToken && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setApiSaveFeedback(null);
+                        setApiDraft((prev) => ({ ...prev, dniRucToken: '' }));
+                      }}
+                      className="text-[11px] font-semibold text-neutral-400 hover:text-red-600 cursor-pointer"
+                    >
+                      Limpiar
+                    </button>
+                  )}
+                </div>
+              </div>
               <div className="relative">
                 <input
                   type={showDniToken ? 'text' : 'password'}
                   data-case-mode="preserve"
-                  value={apiSettings.dniRucToken}
-                  onChange={(e) =>
-                    onUpdateApiSettings({ ...apiSettings, dniRucToken: e.target.value })
-                  }
-                  placeholder="Opcional: déjalo vacío para consultas RENIEC / SUNAT"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={apiDraft.dniRucToken}
+                  onChange={(e) => {
+                    setApiSaveFeedback(null);
+                    setApiDraft((prev) => ({ ...prev, dniRucToken: e.target.value }));
+                  }}
+                  placeholder="Pega tu token API de Consulta DNI / RUC (ej. JWT de APISPERU)"
                   className="w-full h-10 pl-3.5 pr-10 rounded-xl border border-neutral-200 bg-[#f7f6f4] focus:bg-white font-mono-num text-xs focus:outline-none focus:border-[#2c2825]"
                 />
                 <button
@@ -3190,7 +3393,67 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </p>
               )}
             </div>
-          </section>
+
+            {/* BARRA DE GUARDADO EN SUPABASE */}
+            <div className="pt-3 border-t border-neutral-100 space-y-2.5">
+              {apiSaveFeedback && (
+                <div
+                  className={`rounded-xl px-3.5 py-2.5 text-xs font-medium flex items-center gap-2 border ${
+                    apiSaveFeedback.type === 'success'
+                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                      : 'bg-red-50 text-red-700 border-red-200'
+                  }`}
+                >
+                  {apiSaveFeedback.type === 'success' ? (
+                    <Check className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>{apiSaveFeedback.message}</span>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] text-neutral-500">
+                  {hasUnsavedApiChanges
+                    ? 'Tienes cambios pendientes por guardar en Supabase.'
+                    : 'Sincronizado con la tabla configuracion en Supabase.'}
+                </span>
+                <div className="flex items-center gap-2">
+                  {hasUnsavedApiChanges && (
+                    <button
+                      type="button"
+                      disabled={savingApis}
+                      onClick={() => {
+                        setApiSaveFeedback(null);
+                        setApiDraft({
+                          ...apiSettings,
+                          tcProvider: apiSettings.tcProvider || 'auto',
+                          dniRucProvider: apiSettings.dniRucProvider || 'auto',
+                        });
+                      }}
+                      className="h-10 px-3.5 rounded-xl border border-neutral-200 bg-white hover:bg-neutral-50 text-neutral-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      Descartar
+                    </button>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={savingApis}
+                    className="h-10 px-5 rounded-xl bg-[#2c2825] hover:bg-[#1c1917] text-white text-xs font-semibold flex items-center gap-2 cursor-pointer disabled:opacity-60 transition-colors"
+                  >
+                    {savingApis ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Save className="w-3.5 h-3.5" />
+                    )}
+                    Guardar APIs
+                  </button>
+                </div>
+              </div>
+            </div>
+          </form>
 
           {/* Conexión Supabase PostgreSQL & Realtime */}
           <section className="bg-white rounded-[26px] p-6 border border-neutral-200/80 shadow-2xs space-y-4">

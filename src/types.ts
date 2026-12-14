@@ -530,9 +530,21 @@ export interface CorporateLogos {
   isotipo: string;
 }
 
+export type ApiProviderId =
+  | 'auto'
+  | 'apisperu'
+  | 'apiperu_dev'
+  | 'apis_net_pe'
+  | 'apidev_pe'
+  | 'decolecta'
+  | 'json_pe'
+  | 'migo_pe';
+
 export interface ApiSettings {
   tcToken: string;
   dniRucToken: string;
+  tcProvider?: ApiProviderId;
+  dniRucProvider?: ApiProviderId;
   manualTc: number;
   autoFetchTc: boolean;
 }

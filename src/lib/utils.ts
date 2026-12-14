@@ -30,9 +30,36 @@ export const STORAGE_KEYS = {
 export const DEFAULT_API_SETTINGS: ApiSettings = {
   tcToken: '',
   dniRucToken: '',
+  tcProvider: 'auto',
+  dniRucProvider: 'auto',
   manualTc: 3.75,
   autoFetchTc: true,
 };
+
+/**
+ * Extracts a clean API token even if the user pastes a full URL containing `?token=...`
+ * or a `Bearer <token>` header value. Preserves exact token case and symbols.
+ */
+export function extractCleanApiToken(raw: string): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  if (/^bearer\s+/i.test(trimmed)) {
+    return trimmed.replace(/^bearer\s+/i, '').trim();
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const fromQuery =
+        parsed.searchParams.get('token') ||
+        parsed.searchParams.get('api_token') ||
+        parsed.searchParams.get('key');
+      if (fromQuery) return fromQuery.trim();
+    } catch {
+      // fall through
+    }
+  }
+  return trimmed.replace(/[\r\n]/g, '');
+}
 
 export const DEFAULT_COMPANY_INFO: CompanyInfo = {
   nombre: 'MEGA ERP TECH & HARDWARE S.A.C.',
@@ -59,8 +86,13 @@ export function loadApiSettings(): ApiSettings {
       const parsed = JSON.parse(raw);
       return {
         ...DEFAULT_API_SETTINGS,
-        ...parsed,
         manualTc: Number(parsed.manualTc) > 0 ? Number(parsed.manualTc) : 3.75,
+        autoFetchTc:
+          typeof parsed.autoFetchTc === 'boolean'
+            ? parsed.autoFetchTc
+            : DEFAULT_API_SETTINGS.autoFetchTc,
+        tcProvider: parsed.tcProvider || 'auto',
+        dniRucProvider: parsed.dniRucProvider || 'auto',
       };
     }
   } catch {
@@ -70,7 +102,16 @@ export function loadApiSettings(): ApiSettings {
 }
 
 export function saveApiSettings(settings: ApiSettings): void {
-  localStorage.setItem(STORAGE_KEYS.API_SETTINGS, JSON.stringify(settings));
+  // Persist only non-sensitive API preferences in localStorage; API tokens stay in Supabase DB + memory
+  localStorage.setItem(
+    STORAGE_KEYS.API_SETTINGS,
+    JSON.stringify({
+      manualTc: settings.manualTc,
+      autoFetchTc: settings.autoFetchTc,
+      tcProvider: settings.tcProvider || 'auto',
+      dniRucProvider: settings.dniRucProvider || 'auto',
+    })
+  );
 }
 
 export function loadRoundingRule(): RoundingRule {
@@ -517,17 +558,26 @@ export interface ExchangeRateResult {
 
 export async function fetchApisPeruExchangeRate(
   token = '',
-  force = false
+  force = false,
+  provider = 'auto'
 ): Promise<ExchangeRateResult> {
-  const cleanToken = (token || '').trim();
+  const cleanToken = extractCleanApiToken(token);
+  const cleanProvider = (provider || 'auto').trim().toLowerCase();
 
-  // Primary path: Same-origin Express backend proxy (zero CORS, works with or without APISPERU token via official SUNAT)
+  // Primary path: Same-origin Express backend proxy (zero CORS, works with configured provider/token or official SUNAT)
   try {
     const headers: Record<string, string> = { Accept: 'application/json' };
     if (cleanToken) {
       headers['X-Api-Token'] = cleanToken;
     }
-    const url = force ? '/api/tipo-cambio?force=1' : '/api/tipo-cambio';
+    if (cleanProvider && cleanProvider !== 'auto') {
+      headers['X-Api-Provider'] = cleanProvider;
+    }
+    const params = new URLSearchParams();
+    if (force) params.set('force', '1');
+    if (cleanProvider && cleanProvider !== 'auto') params.set('provider', cleanProvider);
+    const qs = params.toString();
+    const url = qs ? `/api/tipo-cambio?${qs}` : '/api/tipo-cambio';
     const res = await fetch(url, { method: 'GET', headers });
     const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
 
@@ -609,7 +659,8 @@ export interface DocumentLookupResult {
 export async function lookupDniOrRuc(
   rawDoc: string,
   token = '',
-  expectedType?: 'DNI' | 'RUC'
+  expectedType?: 'DNI' | 'RUC',
+  options?: { force?: boolean; provider?: string }
 ): Promise<DocumentLookupResult> {
   const doc = rawDoc.replace(/\D/g, '');
   if (expectedType === 'DNI' && doc.length !== 8) {
@@ -623,17 +674,27 @@ export async function lookupDniOrRuc(
   }
 
   const tipo: 'DNI' | 'RUC' = doc.length === 8 ? 'DNI' : 'RUC';
-  const cleanToken = (token || '').trim();
+  const cleanToken = extractCleanApiToken(token);
+  const cleanProvider = (options?.provider || loadApiSettings().dniRucProvider || 'auto')
+    .trim()
+    .toLowerCase();
 
   // Primary path: Same-origin Express backend proxy (zero CORS, live RENIEC/SUNAT with or without token)
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (cleanToken) {
     headers['X-Api-Token'] = cleanToken;
   }
+  if (cleanProvider && cleanProvider !== 'auto') {
+    headers['X-Api-Provider'] = cleanProvider;
+  }
 
   let serverFailedWith404Route = false;
   try {
-    const res = await fetch(`/api/consulta/${tipo.toLowerCase()}/${doc}`, {
+    const params = new URLSearchParams();
+    if (options?.force) params.set('force', '1');
+    if (cleanProvider && cleanProvider !== 'auto') params.set('provider', cleanProvider);
+    const qs = params.toString();
+    const res = await fetch(`/api/consulta/${tipo.toLowerCase()}/${doc}${qs ? `?${qs}` : ''}`, {
       method: 'GET',
       headers,
     });
