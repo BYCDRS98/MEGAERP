@@ -451,99 +451,80 @@ export function parseSerialNumbers(raw: string): string[] {
 }
 
 /**
- * Robust HTTP fetch with automatic CORS proxy fallback (solves "TypeError: Failed to fetch").
- * 1. Tries direct fetch with Authorization: Bearer <token> & Accept: application/json
- * 2. If blocked by CORS or network error, seamlessly retries via corsproxy.io & allorigins.win
+ * Safe fetch wrapper that always aborts with an explicit, human-readable Error
+ * (prevents opaque "signal is aborted without reason" browser messages).
+ */
+async function fetchWithSafeTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = 10000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error('Tiempo de espera agotado al conectar con el servicio.'));
+  }, timeoutMs);
+  try {
+    return await fetch(url, {
+      ...init,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (controller.signal.aborted) {
+      throw new Error('Tiempo de espera agotado al conectar con el servicio. Intenta nuevamente.');
+    }
+    if (err instanceof Error) {
+      if (err.name === 'AbortError' || err.message.toLowerCase().includes('aborted')) {
+        throw new Error('La solicitud tardó demasiado y fue cancelada. Intenta nuevamente.');
+      }
+      throw err;
+    }
+    throw new Error('Error de red al conectar con el servicio.');
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Direct CORS-simple GET call for APISPERU (dniruc.apisperu.com returns Access-Control-Allow-Origin: *
+ * on simple GET requests with ?token=..., whereas sending an Authorization header triggers a failing
+ * OPTIONS preflight). Never routes tokens through untrusted third-party CORS proxies.
  */
 export async function fetchWithCorsFallback(
   targetUrl: string,
   token?: string
 ): Promise<{ data: Record<string, unknown>; viaProxy: boolean }> {
-  const headers: Record<string, string> = {
-    Accept: 'application/json',
-  };
-  if (token && token.trim()) {
-    headers.Authorization = `Bearer ${token.trim()}`;
-  }
-
-  // Attempt 1: Direct call with Bearer token
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 7000);
-    const directRes = await fetch(targetUrl, {
-      method: 'GET',
-      headers,
-      mode: 'cors',
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-
-    if (directRes.ok) {
-      const json = (await directRes.json()) as Record<string, unknown>;
-      return { data: json, viaProxy: false };
-    }
-    // If server explicitly returned 401/403/404 with JSON, surface the real API status
-    if (directRes.status === 401 || directRes.status === 403) {
-      throw new Error(`Token inválido o expirado en APISPERU (${directRes.status}).`);
-    }
-    if (directRes.status === 404) {
-      throw new Error(`Recurso no encontrado en APISPERU (404).`);
-    }
-  } catch (err) {
-    // Re-throw explicit auth errors immediately without wasting proxy calls
-    if (err instanceof Error && err.message.includes('Token inválido')) {
-      throw err;
-    }
-    // Otherwise fall through to transparent CORS proxies (TypeError: Failed to fetch, CORS block, etc.)
-  }
-
-  // Ensure query token is present in URL for proxy relays that strip Authorization headers
   let urlWithToken = targetUrl;
-  if (token && token.trim() && !targetUrl.includes('token=')) {
+  const cleanToken = token ? extractCleanApiToken(token) : '';
+  if (cleanToken && !targetUrl.includes('token=')) {
     const sep = targetUrl.includes('?') ? '&' : '?';
-    urlWithToken = `${targetUrl}${sep}token=${encodeURIComponent(token.trim())}`;
+    urlWithToken = `${targetUrl}${sep}token=${encodeURIComponent(cleanToken)}`;
   }
 
-  const proxies = [
-    (u: string) => `https://corsproxy.io/?${encodeURIComponent(u)}`,
-    (u: string) => `https://api.allorigins.win/raw?url=${encodeURIComponent(u)}`,
-  ];
-
-  let lastError: unknown = null;
-
-  for (const buildProxyUrl of proxies) {
-    try {
-      const proxyUrl = buildProxyUrl(urlWithToken);
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 9000);
-      const proxyRes = await fetch(proxyUrl, {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-
-      if (!proxyRes.ok) {
-        if (proxyRes.status === 401 || proxyRes.status === 403) {
-          throw new Error(`APISPERU rechazó el token (${proxyRes.status}).`);
-        }
-        lastError = new Error(`Proxy devolvió estado HTTP ${proxyRes.status}`);
-        continue;
-      }
-
-      const text = await proxyRes.text();
-      const json = JSON.parse(text) as Record<string, unknown>;
-      return { data: json, viaProxy: true };
-    } catch (proxyErr) {
-      lastError = proxyErr;
-    }
-  }
-
-  throw new Error(
-    lastError instanceof Error
-      ? `No se pudo conectar con APISPERU (directo ni vía proxy CORS): ${lastError.message}`
-      : 'Error de red/CORS al consultar APISPERU.'
+  const directRes = await fetchWithSafeTimeout(
+    urlWithToken,
+    {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      mode: 'cors',
+    },
+    9000
   );
+
+  if (directRes.status === 401 || directRes.status === 403) {
+    throw new Error(`Token inválido o expirado en APISPERU (${directRes.status}).`);
+  }
+  if (directRes.status === 404) {
+    throw new Error('No se encontraron datos en APISPERU (404).');
+  }
+  if (!directRes.ok) {
+    throw new Error(`APISPERU devolvió estado HTTP ${directRes.status}.`);
+  }
+
+  const json = (await directRes.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!json) {
+    throw new Error('APISPERU devolvió una respuesta inválida.');
+  }
+  return { data: json, viaProxy: false };
 }
 
 export interface ExchangeRateResult {
@@ -564,7 +545,9 @@ export async function fetchApisPeruExchangeRate(
   const cleanToken = extractCleanApiToken(token);
   const cleanProvider = (provider || 'auto').trim().toLowerCase();
 
-  // Primary path: Same-origin Express backend proxy (zero CORS, works with configured provider/token or official SUNAT)
+  // Primary path: Same-origin Express backend proxy (zero CORS, parallel allowlisted providers + SUNAT Oficial)
+  let backendReturnedJson = false;
+  let backendError: Error | null = null;
   try {
     const headers: Record<string, string> = { Accept: 'application/json' };
     if (cleanToken) {
@@ -578,69 +561,130 @@ export async function fetchApisPeruExchangeRate(
     if (cleanProvider && cleanProvider !== 'auto') params.set('provider', cleanProvider);
     const qs = params.toString();
     const url = qs ? `/api/tipo-cambio?${qs}` : '/api/tipo-cambio';
-    const res = await fetch(url, { method: 'GET', headers });
-    const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
 
-    if (res.ok && json) {
-      const venta = Number(json.venta);
-      const compra = Number(json.compra ?? venta);
-      if (Number.isFinite(venta) && venta > 0) {
-        return {
-          venta,
-          compra: Number.isFinite(compra) && compra > 0 ? compra : venta,
-          origen: 'api',
-          fecha: String(json.fecha || new Date().toISOString().slice(0, 10)),
-          source: String(json.source || 'SUNAT Oficial'),
-          cached: Boolean(json.cached),
-        };
+    const res = await fetchWithSafeTimeout(url, { method: 'GET', headers }, 12000);
+    const contentType = res.headers.get('content-type') || '';
+    const isJson = contentType.includes('application/json');
+    const json = isJson
+      ? ((await res.json().catch(() => null)) as Record<string, unknown> | null)
+      : null;
+
+    if (isJson && json) {
+      backendReturnedJson = true;
+      if (res.ok) {
+        const venta = Number(json.venta);
+        const compra = Number(json.compra ?? venta);
+        if (Number.isFinite(venta) && venta > 0) {
+          return {
+            venta,
+            compra: Number.isFinite(compra) && compra > 0 ? compra : venta,
+            origen: 'api',
+            fecha: String(json.fecha || new Date().toISOString().slice(0, 10)),
+            source: String(json.source || 'SUNAT Oficial'),
+            cached: Boolean(json.cached),
+          };
+        }
+      }
+      if (json.error) {
+        backendError = new Error(String(json.error));
       }
     }
+  } catch (err) {
+    backendError =
+      err instanceof Error ? err : new Error('No se pudo conectar con el servidor de Tipo de Cambio.');
+  }
 
-    if (res.status >= 400 && res.status !== 404 && json?.error) {
-      throw new Error(String(json.error));
-    }
-  } catch (serverErr) {
-    // If no token was provided and server route failed, surface the error directly
-    if (!cleanToken) {
-      throw serverErr instanceof Error
-        ? serverErr
-        : new Error('No se pudo consultar el Tipo de Cambio SUNAT en vivo.');
+  // If the Express backend responded with an explicit JSON error, do not fall into external proxies
+  if (backendReturnedJson && backendError) {
+    throw backendError;
+  }
+
+  // Fallback path (only when /api/tipo-cambio is absent on static hosting):
+  // 1. Direct CORS-simple APISPERU call if user configured a JWT token
+  if (cleanToken && cleanToken.startsWith('eyJ')) {
+    const endpoints = [
+      `https://dniruc.apisperu.com/api/v1/tipo-de-cambio?token=${encodeURIComponent(cleanToken)}`,
+      `https://dniruc.apisperu.com/api/v1/tipo-cambio?token=${encodeURIComponent(cleanToken)}`,
+    ];
+    for (const url of endpoints) {
+      try {
+        const { data } = await fetchWithCorsFallback(url, cleanToken);
+        const venta = Number(data.precioVenta ?? data.venta ?? data.sell);
+        const compra = Number(data.precioCompra ?? data.compra ?? data.buy ?? venta);
+        if (Number.isFinite(venta) && venta > 0) {
+          return {
+            venta,
+            compra: Number.isFinite(compra) && compra > 0 ? compra : venta,
+            origen: 'api',
+            fecha: String(data.fecha || new Date().toISOString().slice(0, 10)),
+            source: 'APISPERU SUNAT',
+            viaProxy: false,
+          };
+        }
+      } catch {
+        // Continue to CORS-native USD/PEN market backups
+      }
     }
   }
 
-  // Fallback path if backend route is unavailable and user provided an explicit APISPERU token
-  const endpoints = [
-    `https://dniruc.apisperu.com/api/v1/tipo-de-cambio?token=${encodeURIComponent(cleanToken)}`,
-    `https://dniruc.apisperu.com/api/v1/tipo-cambio?token=${encodeURIComponent(cleanToken)}`,
-  ];
-
-  let lastErr: unknown = null;
-  for (const url of endpoints) {
-    try {
-      const { data, viaProxy } = await fetchWithCorsFallback(url, cleanToken);
-      const venta = Number(data.precioVenta ?? data.venta ?? data.sell);
-      const compra = Number(data.precioCompra ?? data.compra ?? data.buy ?? venta);
-      if (Number.isFinite(venta) && venta > 0) {
+  // 2. CORS-native USD/PEN live market rate backups (Access-Control-Allow-Origin: *)
+  try {
+    const erRes = await fetchWithSafeTimeout(
+      'https://open.er-api.com/v6/latest/USD',
+      { method: 'GET', headers: { Accept: 'application/json' }, mode: 'cors' },
+      7000
+    );
+    if (erRes.ok) {
+      const erJson = (await erRes.json().catch(() => null)) as Record<string, unknown> | null;
+      const rates =
+        erJson && typeof erJson.rates === 'object' && erJson.rates !== null
+          ? (erJson.rates as Record<string, unknown>)
+          : null;
+      const pen = rates ? Number(rates.PEN) : NaN;
+      if (Number.isFinite(pen) && pen > 0) {
         return {
-          venta,
-          compra: Number.isFinite(compra) && compra > 0 ? compra : venta,
+          venta: Math.round(pen * 1000) / 1000,
+          compra: Math.round(Math.max(0.1, pen - 0.015) * 1000) / 1000,
           origen: 'api',
-          fecha: String(data.fecha || new Date().toISOString().slice(0, 10)),
-          source: 'APISPERU SUNAT',
-          viaProxy,
+          fecha: new Date().toISOString().slice(0, 10),
+          source: 'Mercado USD/PEN',
+          viaProxy: false,
         };
       }
-      if (data.success === false && data.message) {
-        lastErr = new Error(String(data.message));
-      }
-    } catch (err) {
-      lastErr = err;
     }
+  } catch {
+    // Try secondary CORS-native CDN backup
   }
 
-  throw lastErr instanceof Error
-    ? lastErr
-    : new Error('No se pudo obtener el Tipo de Cambio en vivo.');
+  try {
+    const cdnRes = await fetchWithSafeTimeout(
+      'https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json',
+      { method: 'GET', headers: { Accept: 'application/json' }, mode: 'cors' },
+      7000
+    );
+    if (cdnRes.ok) {
+      const cdnJson = (await cdnRes.json().catch(() => null)) as Record<string, unknown> | null;
+      const usdMap =
+        cdnJson && typeof cdnJson.usd === 'object' && cdnJson.usd !== null
+          ? (cdnJson.usd as Record<string, unknown>)
+          : null;
+      const pen = usdMap ? Number(usdMap.pen) : NaN;
+      if (Number.isFinite(pen) && pen > 0) {
+        return {
+          venta: Math.round(pen * 1000) / 1000,
+          compra: Math.round(Math.max(0.1, pen - 0.015) * 1000) / 1000,
+          origen: 'api',
+          fecha: String(cdnJson?.date || new Date().toISOString().slice(0, 10)),
+          source: 'Mercado USD/PEN',
+          viaProxy: false,
+        };
+      }
+    }
+  } catch {
+    // All live backups failed
+  }
+
+  throw backendError || new Error('No se pudo obtener el Tipo de Cambio en vivo en este momento.');
 }
 
 export interface DocumentLookupResult {
@@ -679,7 +723,7 @@ export async function lookupDniOrRuc(
     .trim()
     .toLowerCase();
 
-  // Primary path: Same-origin Express backend proxy (zero CORS, live RENIEC/SUNAT with or without token)
+  // Primary path: Same-origin Express backend proxy (zero CORS, parallel providers + live RENIEC/SUNAT)
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (cleanToken) {
     headers['X-Api-Token'] = cleanToken;
@@ -688,50 +732,56 @@ export async function lookupDniOrRuc(
     headers['X-Api-Provider'] = cleanProvider;
   }
 
-  let serverFailedWith404Route = false;
+  let backendReturnedJson = false;
+  let backendError: Error | null = null;
   try {
     const params = new URLSearchParams();
     if (options?.force) params.set('force', '1');
     if (cleanProvider && cleanProvider !== 'auto') params.set('provider', cleanProvider);
     const qs = params.toString();
-    const res = await fetch(`/api/consulta/${tipo.toLowerCase()}/${doc}${qs ? `?${qs}` : ''}`, {
-      method: 'GET',
-      headers,
-    });
+    const res = await fetchWithSafeTimeout(
+      `/api/consulta/${tipo.toLowerCase()}/${doc}${qs ? `?${qs}` : ''}`,
+      { method: 'GET', headers },
+      12000
+    );
     const contentType = res.headers.get('content-type') || '';
     const isJson = contentType.includes('application/json');
-    const json = isJson ? ((await res.json().catch(() => null)) as Record<string, unknown> | null) : null;
+    const json = isJson
+      ? ((await res.json().catch(() => null)) as Record<string, unknown> | null)
+      : null;
 
-    if (res.ok && json && json.nombre) {
-      return {
-        documento: String(json.documento || doc),
-        tipo,
-        nombre: String(json.nombre),
-        direccion: String(json.direccion || ''),
-        estado: json.estado ? String(json.estado) : undefined,
-        condicion: json.condicion ? String(json.condicion) : undefined,
-        source: String(json.source || (tipo === 'DNI' ? 'RENIEC Oficial' : 'SUNAT Oficial')),
-        simulated: false,
-        cached: Boolean(json.cached),
-      };
-    }
-
-    if (res.status === 404 && !isJson) {
-      serverFailedWith404Route = true;
-    } else if (json?.error) {
-      throw new Error(String(json.error));
-    } else if (!res.ok) {
-      throw new Error(`No se pudo consultar el ${tipo} ${doc} (HTTP ${res.status}).`);
+    if (isJson && json) {
+      backendReturnedJson = true;
+      if (res.ok && json.nombre) {
+        return {
+          documento: String(json.documento || doc),
+          tipo,
+          nombre: String(json.nombre),
+          direccion: String(json.direccion || ''),
+          estado: json.estado ? String(json.estado) : undefined,
+          condicion: json.condicion ? String(json.condicion) : undefined,
+          source: String(json.source || (tipo === 'DNI' ? 'RENIEC Oficial' : 'SUNAT Oficial')),
+          simulated: false,
+          cached: Boolean(json.cached),
+        };
+      }
+      if (json.error) {
+        backendError = new Error(String(json.error));
+      } else if (!res.ok) {
+        backendError = new Error(`No se pudo consultar el ${tipo} ${doc} (HTTP ${res.status}).`);
+      }
     }
   } catch (err) {
-    if (!serverFailedWith404Route && !cleanToken) {
-      throw err instanceof Error
-        ? err
-        : new Error(`No se pudo consultar el ${tipo} ${doc}.`);
-    }
+    backendError =
+      err instanceof Error ? err : new Error(`No se pudo consultar el ${tipo} ${doc}.`);
   }
 
-  // Secondary browser fallback only if Express route is absent and user provided an APISPERU token
+  // If Express backend responded with an explicit JSON error (404/429/502), surface it cleanly
+  if (backendReturnedJson && backendError) {
+    throw backendError;
+  }
+
+  // Secondary direct CORS-simple fallback (only when /api/consulta is absent on static hosting)
   if (cleanToken) {
     const endpoint =
       tipo === 'DNI'
@@ -786,7 +836,12 @@ export async function lookupDniOrRuc(
     }
   }
 
-  throw new Error(`No se encontraron resultados para el ${tipo} ${doc}.`);
+  throw (
+    backendError ||
+    new Error(
+      `No se pudo consultar el ${tipo} ${doc}. Verifica tu conexión o configura tu token de APISPERU en Configuración → APIs.`
+    )
+  );
 }
 
 /**
